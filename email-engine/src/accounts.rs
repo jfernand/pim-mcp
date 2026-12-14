@@ -356,6 +356,8 @@ impl<C: Connector> Engine<C> {
         };
         self.forget(&removed.id)
             .await;
+        // Its queued commands first, then its cache (cache plan, "Lifecycle").
+        self.drop_cached_account(&removed.id)?;
         secrets::delete_all(store, &removed.id).await?;
         Ok(removed)
     }

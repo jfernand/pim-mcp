@@ -4,9 +4,12 @@
 use std::sync::Arc;
 
 use email_engine::accounts::{AccountStatus, AccountUpdate, LoginStart, NewAccount};
+use email_engine::cache::queue::{Command, Op, State};
+use email_engine::cache::worker::CommandStatus;
 use email_engine::compose::{Attachment, Compose};
 use email_engine::config::{Account, AuthMethod, Provider, RemoveBy, SmtpSecurity};
 use email_engine::messages::{MessagePage, MessageSummary, MessageView, SearchCriteria};
+use email_engine::queued::{CacheStatus, Discarded, Mutation, QueueDepth, utc_rfc3339};
 use email_engine::sending::SendReport;
 use email_engine::{Engine, LoginState, SetupNeeded, oauth};
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -207,6 +210,9 @@ pub struct ListMessagesArgs {
     /// Only unread messages.
     #[serde(default)]
     pub unread_only: bool,
+    /// Sync the mailbox with the server first, even if the local cache is fresh.
+    #[serde(default)]
+    pub refresh: bool,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -237,6 +243,9 @@ pub struct SearchArgs {
     pub raw: Option<String>,
     #[serde(default = "default_limit")]
     pub limit: usize,
+    /// Sync the mailbox with the server first, even if the local cache is fresh.
+    #[serde(default)]
+    pub refresh: bool,
 }
 
 #[derive(Deserialize, JsonSchema, Clone, Copy, Default, PartialEq)]
@@ -266,6 +275,9 @@ pub struct ReadMessageArgs {
     pub mark_read: bool,
     /// Truncate the body to this many characters (default 20000).
     pub max_chars: Option<usize>,
+    /// Sync the mailbox with the server first, even if the local cache is fresh.
+    #[serde(default)]
+    pub refresh: bool,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -424,7 +436,187 @@ pub struct LabelArgs {
     pub remove: Vec<String>,
 }
 
+#[derive(Deserialize, JsonSchema)]
+pub struct OptionalAccountArg {
+    /// Account id or email address. Omit for all accounts.
+    pub account: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct CommandArg {
+    /// The command's number (`commands` in a tool result, `seq` in pending_commands).
+    pub seq: u64,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct SyncMailboxArgs {
+    /// Account id or email address. Omit to use the default (first) account.
+    pub account: Option<String>,
+    /// Mailbox to sync (default INBOX).
+    #[serde(default = "inbox")]
+    pub mailbox: String,
+}
+
 // ---------- JSON results ----------
+
+const QUEUED_NOTE: &str = "applied locally but not yet confirmed by the server; it is retried in the \
+                           background. Do not tell the user it is done: say it is pending, and check \
+                           pending_commands later.";
+
+/// Add a mutation's outcome to a tool result: `status` (done | failed | queued), the queued
+/// `commands`, and `error` when it failed.
+fn add_mutation(v: &mut Value, m: &Mutation) {
+    v["commands"] = json!(m.commands);
+    match &m.status {
+        CommandStatus::Done => v["status"] = json!("done"),
+        CommandStatus::Queued => {
+            v["status"] = json!("queued");
+            v["note"] = json!(QUEUED_NOTE);
+        }
+        CommandStatus::Failed { error } => {
+            v["status"] = json!("failed");
+            v["error"] = json!(error);
+            v["note"] = json!(
+                "the server refused the change; the local cache is being reverted to the \
+                 server's state. retry_command re-arms it, discard_command drops it."
+            );
+        }
+    }
+}
+
+fn mutation_json(fields: Value, m: &Mutation) -> Value {
+    let mut v = fields;
+    add_mutation(&mut v, m);
+    v
+}
+
+fn state_name(s: &State) -> &'static str {
+    match s {
+        State::Pending => "pending",
+        State::InFlight { .. } => "in_flight",
+        State::Failed { .. } => "failed",
+    }
+}
+
+fn command_json(c: &Command) -> Value {
+    let mut v = json!({
+        "seq": c.seq,
+        "account": c.account,
+        "op": c.op.kind(),
+        "state": state_name(&c.state),
+        "created": utc_rfc3339(c.created),
+        "attempts": c.attempts,
+    });
+    match &c.op {
+        Op::SetFlags {
+            mailbox,
+            uids,
+            add,
+            remove,
+            ..
+        } => {
+            v["mailbox"] = json!(mailbox);
+            v["uids"] = json!(uids);
+            v["add"] = json!(add);
+            v["remove"] = json!(remove);
+        }
+        Op::Move { from, uids, to, .. } | Op::Copy { from, uids, to, .. } => {
+            v["mailbox"] = json!(from);
+            v["uids"] = json!(uids);
+            v["destination"] = json!(to);
+        }
+        Op::Expunge { mailbox, uids, .. } => {
+            v["mailbox"] = json!(mailbox);
+            v["uids"] = json!(uids);
+        }
+        Op::Append { mailbox, raw, .. } => {
+            v["mailbox"] = json!(mailbox);
+            v["size"] = json!(raw.len());
+        }
+    }
+    if let State::Failed { error } = &c.state {
+        v["error"] = json!(error);
+    }
+    if c.not_before > 0 && c.state == State::Pending {
+        v["next_attempt"] = json!(utc_rfc3339(c.not_before));
+    }
+    v
+}
+
+fn depth_json(d: &QueueDepth) -> Value {
+    json!({ "pending": d.pending, "in_flight": d.in_flight, "failed": d.failed })
+}
+
+fn cache_status_json(st: &CacheStatus) -> Value {
+    let accounts: Vec<Value> = st
+        .accounts
+        .iter()
+        .map(|a| {
+            let mailboxes: Vec<Value> = a
+                .mailboxes
+                .iter()
+                .map(|(name, m)| {
+                    json!({
+                        "mailbox": name,
+                        "last_sync": utc_rfc3339(m.last_sync),
+                        "messages": m.exists,
+                        "unread": m.unread,
+                        "backfill_pending": m.backfill_pending(),
+                    })
+                })
+                .collect();
+            json!({
+                "account": a.account,
+                "mailboxes": mailboxes,
+                "queue": depth_json(&a.queue),
+            })
+        })
+        .collect();
+    json!({
+        "cache_enabled": true,
+        "worker_running": st.worker,
+        "cache_bytes": st.cache_bytes,
+        "queue_bytes": st.queue_bytes,
+        "queue": depth_json(&st.queue),
+        "accounts": accounts,
+    })
+}
+
+fn discarded_json(d: &Discarded) -> Value {
+    let mut v = json!({
+        "discarded": command_json(&d.command),
+        "resynced": d.resynced,
+    });
+    if !d
+        .errors
+        .is_empty()
+    {
+        v["resync_errors"] = d
+            .errors
+            .iter()
+            .map(|(m, e)| (m.clone(), json!(e)))
+            .collect::<serde_json::Map<_, _>>()
+            .into();
+    }
+    if matches!(
+        d.command
+            .state,
+        State::InFlight { .. }
+    ) || d
+        .command
+        .attempts
+        > 0
+    {
+        v["note"] = json!(
+            "the command had already been sent at least once, so the server may still have applied it; \
+             check the mailbox"
+        );
+    }
+    v
+}
+
+const CACHE_DISABLED: &str =
+    "the local cache is disabled: changes go straight to the server and nothing is queued";
 
 fn account_json(a: &Account, index: usize) -> Value {
     json!({
@@ -558,13 +750,19 @@ fn status_json(st: &AccountStatus) -> Value {
 }
 
 fn sent_json(account: &Account, c: &Compose, report: &SendReport) -> Value {
-    json!({
+    let mut v = json!({
         "sent": true,
         "account": account.id,
         "to": c.to, "cc": c.cc, "bcc": c.bcc,
         "subject": c.subject,
         "notes": report.notes,
-    })
+    });
+    if let Some(m) = &report.sent_copy {
+        let mut copy = json!({});
+        add_mutation(&mut copy, m);
+        v["sent_copy"] = copy;
+    }
+    v
 }
 
 fn draft_json(mailbox: &str, replace_uid: Option<u32>, c: &Compose) -> Value {
@@ -607,6 +805,40 @@ fn open_browser(url: &str) {
 }
 
 impl EmailServer {
+    /// Sync `mailbox` first if `refresh` is set and the cache is on. Returns why the server
+    /// could not be reached, if it could not.
+    async fn refresh(
+        &self,
+        account: &Account,
+        mailbox: &str,
+        refresh: bool,
+    ) -> Result<Option<String>, String> {
+        if !refresh
+            || self
+                .engine
+                .cache_handle()
+                .is_none()
+        {
+            return Ok(None);
+        }
+        Ok(self
+            .engine
+            .sync_mailbox(account, mailbox)
+            .await
+            .map_err(fail)?
+            .stale)
+    }
+
+    fn require_cache(&self) -> Result<(), String> {
+        match self
+            .engine
+            .cache_handle()
+        {
+            Some(_) => Ok(()),
+            None => Err(CACHE_DISABLED.into()),
+        }
+    }
+
     /// Send `c`, or save it as a draft, and describe the outcome.
     async fn send_or_draft(
         &self,
@@ -927,11 +1159,20 @@ impl EmailServer {
                     .as_deref(),
             )
             .await?;
-        let page = self
+        let stale = self
+            .refresh(&account, &a.mailbox, a.refresh)
+            .await?;
+        let mut page = self
             .engine
             .list_messages(&account, &a.mailbox, a.unread_only, a.offset, a.limit)
             .await
             .map_err(fail)?;
+        if page
+            .stale
+            .is_none()
+        {
+            page.stale = stale;
+        }
         let mut v = json!({
             "account": account.id,
             "mailbox": a.mailbox,
@@ -966,11 +1207,20 @@ impl EmailServer {
             gmail_query: a.gmail_query,
             raw: a.raw,
         };
-        let (query, page) = self
+        let stale = self
+            .refresh(&account, &a.mailbox, a.refresh)
+            .await?;
+        let (query, mut page) = self
             .engine
             .search(&account, &a.mailbox, &criteria, a.limit)
             .await
             .map_err(fail)?;
+        if page
+            .stale
+            .is_none()
+        {
+            page.stale = stale;
+        }
         let mut v = json!({
             "account": account.id,
             "mailbox": a.mailbox,
@@ -991,6 +1241,9 @@ impl EmailServer {
                 a.account
                     .as_deref(),
             )
+            .await?;
+        let stale = self
+            .refresh(&account, &a.mailbox, a.refresh)
             .await?;
         let fetched = self
             .engine
@@ -1026,7 +1279,7 @@ impl EmailServer {
                 })
             })
             .collect();
-        done(json!({
+        let mut out = json!({
             "account": account.id,
             "mailbox": a.mailbox,
             "uid": a.uid,
@@ -1042,7 +1295,13 @@ impl EmailServer {
             "body": body,
             "body_truncated": truncated,
             "attachments": attachments,
-        }))
+        });
+        if let Some(why) = stale {
+            out["stale"] = json!(format!(
+                "the server could not be reached to refresh ({why}); served from the local cache"
+            ));
+        }
+        done(out)
     }
 
     #[tool(
@@ -1203,12 +1462,15 @@ impl EmailServer {
                     .as_deref(),
             )
             .await?;
-        let (added, removed) = self
+        let (added, removed, m) = self
             .engine
             .update_flags(&account, &a.mailbox, &a.uids, &a.add, &a.remove)
             .await
             .map_err(fail)?;
-        done(json!({ "uids": a.uids, "added": added, "removed": removed }))
+        done(mutation_json(
+            json!({ "uids": a.uids, "added": added, "removed": removed }),
+            &m,
+        ))
     }
 
     #[tool(
@@ -1221,12 +1483,15 @@ impl EmailServer {
                     .as_deref(),
             )
             .await?;
-        let dest = self
+        let (dest, m) = self
             .engine
             .move_messages(&account, &a.mailbox, &a.uids, &a.destination)
             .await
             .map_err(fail)?;
-        done(json!({ "moved": a.uids, "from": a.mailbox, "to": dest }))
+        done(mutation_json(
+            json!({ "moved": a.uids, "from": a.mailbox, "to": dest }),
+            &m,
+        ))
     }
 
     #[tool(description = "Copy messages to another mailbox (for Gmail, this adds a label).")]
@@ -1237,12 +1502,15 @@ impl EmailServer {
                     .as_deref(),
             )
             .await?;
-        let dest = self
+        let (dest, m) = self
             .engine
             .copy_messages(&account, &a.mailbox, &a.uids, &a.destination)
             .await
             .map_err(fail)?;
-        done(json!({ "copied": a.uids, "from": a.mailbox, "to": dest }))
+        done(mutation_json(
+            json!({ "copied": a.uids, "from": a.mailbox, "to": dest }),
+            &m,
+        ))
     }
 
     #[tool(
@@ -1257,11 +1525,15 @@ impl EmailServer {
                     .as_deref(),
             )
             .await?;
-        self.engine
+        let m = self
+            .engine
             .delete_messages(&account, &a.mailbox, &a.uids)
             .await
             .map_err(fail)?;
-        done(json!({ "deleted_permanently": a.uids, "mailbox": a.mailbox }))
+        done(mutation_json(
+            json!({ "deleted_permanently": a.uids, "mailbox": a.mailbox }),
+            &m,
+        ))
     }
 
     #[tool(description = "Gmail only: add or remove labels on messages without moving them.")]
@@ -1278,6 +1550,128 @@ impl EmailServer {
             .map_err(fail)?;
         done(json!({ "uids": a.uids, "added": a.add, "removed": a.remove }))
     }
+
+    // ----- queue and cache -----
+
+    #[tool(
+        description = "List changes (flags, moves, copies, deletions, Sent copies) applied locally but not yet confirmed \
+        by the server: pending, in flight, or failed (with the error). A command no longer listed is done."
+    )]
+    async fn pending_commands(&self, Parameters(a): Parameters<OptionalAccountArg>) -> ToolResult {
+        if self
+            .require_cache()
+            .is_err()
+        {
+            return done(json!({ "cache_enabled": false, "commands": [], "note": CACHE_DISABLED }));
+        }
+        let id = match a.account {
+            Some(k) => Some(
+                self.account(Some(&k))
+                    .await?
+                    .id,
+            ),
+            None => None,
+        };
+        let commands = self
+            .engine
+            .pending_commands(id.as_deref())
+            .map_err(fail)?;
+        done(json!({
+            "commands": commands
+                .iter()
+                .map(command_json)
+                .collect::<Vec<_>>(),
+        }))
+    }
+
+    #[tool(
+        description = "Retry a failed command from pending_commands: it is applied locally again and sent to the server. \
+        Returns its status like the tool that queued it."
+    )]
+    async fn retry_command(&self, Parameters(a): Parameters<CommandArg>) -> ToolResult {
+        self.require_cache()?;
+        let m = self
+            .engine
+            .retry_command(a.seq)
+            .await
+            .map_err(fail)?;
+        done(mutation_json(json!({ "seq": a.seq }), &m))
+    }
+
+    #[tool(
+        description = "Drop a queued or failed command from pending_commands without applying it, then resync its \
+        mailboxes so the local cache shows the server's state again."
+    )]
+    async fn discard_command(&self, Parameters(a): Parameters<CommandArg>) -> ToolResult {
+        self.require_cache()?;
+        let d = self
+            .engine
+            .discard_command(a.seq)
+            .await
+            .map_err(fail)?;
+        done(discarded_json(&d))
+    }
+
+    #[tool(
+        description = "Sync a mailbox with the server now, even if the local cache is fresh. \
+        (list_messages, search_messages and read_message also take refresh=true.)"
+    )]
+    async fn sync_mailbox(&self, Parameters(a): Parameters<SyncMailboxArgs>) -> ToolResult {
+        self.require_cache()?;
+        let account = self
+            .account(
+                a.account
+                    .as_deref(),
+            )
+            .await?;
+        let s = self
+            .engine
+            .sync_mailbox(&account, &a.mailbox)
+            .await
+            .map_err(fail)?;
+        let mut v = json!({
+            "account": account.id,
+            "mailbox": a.mailbox,
+            "synced": s.stale.is_none(),
+            "last_sync": utc_rfc3339(s.state.last_sync),
+            "messages": s.state.exists,
+            "unread": s.state.unread,
+            "backfill_pending": s.state.backfill_pending(),
+        });
+        if let Some(why) = &s.stale {
+            v["stale"] = json!(format!(
+                "the server could not be reached ({why}); the cache is as of its last sync"
+            ));
+        }
+        done(v)
+    }
+
+    #[tool(
+        description = "Show the local cache: per account, each synced mailbox's last sync time, message and unread counts \
+        and whether older mail is still being fetched; the command queue's depth; store sizes when known."
+    )]
+    async fn cache_status(&self, Parameters(a): Parameters<OptionalAccountArg>) -> ToolResult {
+        if self
+            .require_cache()
+            .is_err()
+        {
+            return done(json!({ "cache_enabled": false, "note": CACHE_DISABLED }));
+        }
+        let ids = match a.account {
+            Some(k) => Some(vec![
+                self.account(Some(&k))
+                    .await?
+                    .id,
+            ]),
+            None => None,
+        };
+        let st = self
+            .engine
+            .cache_status(ids.as_deref())
+            .await
+            .map_err(fail)?;
+        done(cache_status_json(&st))
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -1293,7 +1687,11 @@ impl ServerHandler for EmailServer {
                  Each account's settings and how to apply them are returned by list_accounts \
                  (e.g. `remove_messages` says whether removing means move_messages to trash or delete_messages); \
                  check them before removing messages, and change them with update_account. \
-                 Sending email and deleting messages act on the user's real mailbox, so confirm recipients and content with the user first.",
+                 Sending email and deleting messages act on the user's real mailbox, so confirm recipients and content with the user first. \
+                 Changes to messages (flags, moves, copies, deletions, the Sent copy of a sent message) apply locally at once and survive restarts, \
+                 but are done only once the server confirms them: each such result has a `status` of done, failed or queued. \
+                 A queued change must NOT be reported to the user as done: say it is pending, and check pending_commands later; \
+                 failed changes also show up there, to retry_command or discard_command.",
             )
     }
 }
@@ -1375,6 +1773,147 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err, "no accounts configured; add one with add_account");
+    }
+
+    #[test]
+    fn mutating_results_carry_status_and_commands() {
+        let done = mutation_json(json!({ "moved": [1] }), &Mutation::direct());
+        assert_eq!(
+            done,
+            json!({ "moved": [1], "status": "done", "commands": [] })
+        );
+
+        let queued = mutation_json(
+            json!({ "moved": [1] }),
+            &Mutation {
+                status: CommandStatus::Queued,
+                commands: vec![7],
+            },
+        );
+        assert_eq!(queued["status"], json!("queued"));
+        assert_eq!(queued["commands"], json!([7]));
+        assert!(
+            queued["note"]
+                .as_str()
+                .unwrap()
+                .contains("Do not tell the user it is done")
+        );
+        assert!(
+            queued
+                .get("error")
+                .is_none()
+        );
+
+        let failed = mutation_json(
+            json!({}),
+            &Mutation {
+                status: CommandStatus::Failed {
+                    error: "NO read-only".into(),
+                },
+                commands: vec![8],
+            },
+        );
+        assert_eq!(failed["status"], json!("failed"));
+        assert_eq!(failed["error"], json!("NO read-only"));
+        assert_eq!(failed["commands"], json!([8]));
+    }
+
+    #[test]
+    fn commands_are_listed_without_message_bodies() {
+        let c = Command {
+            seq: 3,
+            account: "me".into(),
+            created: 1_800_000_000,
+            attempts: 2,
+            state: State::Failed {
+                error: "boom".into(),
+            },
+            not_before: 0,
+            prepared: None,
+            op: Op::Append {
+                mailbox: "Sent".into(),
+                flags: vec![],
+                raw: b"Subject: x\r\n\r\nbody".to_vec(),
+            },
+        };
+        let v = command_json(&c);
+        assert_eq!(v["seq"], json!(3));
+        assert_eq!(v["op"], json!("append"));
+        assert_eq!(v["state"], json!("failed"));
+        assert_eq!(v["error"], json!("boom"));
+        assert_eq!(v["mailbox"], json!("Sent"));
+        assert_eq!(v["size"], json!(18));
+        assert_eq!(v["created"], json!("2027-01-15T08:00:00Z"));
+        assert!(
+            v.get("raw")
+                .is_none()
+        );
+
+        let c = Command {
+            state: State::Pending,
+            not_before: 1_800_000_060,
+            op: Op::Move {
+                from: "INBOX".into(),
+                uidvalidity: 1,
+                uids: vec![4, 5],
+                to: "Archive".into(),
+            },
+            ..c
+        };
+        let v = command_json(&c);
+        assert_eq!(v["uids"], json!([4, 5]));
+        assert_eq!(v["destination"], json!("Archive"));
+        assert_eq!(v["next_attempt"], json!("2027-01-15T08:01:00Z"));
+    }
+
+    #[tokio::test]
+    async fn without_a_cache_the_queue_tools_say_so() {
+        let server = EmailServer::new(Arc::new(Engine::default()));
+        let v: Value = serde_json::from_str(
+            &server
+                .pending_commands(Parameters(OptionalAccountArg { account: None }))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(v["cache_enabled"], json!(false));
+        assert_eq!(v["commands"], json!([]));
+        let v: Value = serde_json::from_str(
+            &server
+                .cache_status(Parameters(OptionalAccountArg { account: None }))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(v["cache_enabled"], json!(false));
+        assert_eq!(
+            server
+                .retry_command(Parameters(CommandArg { seq: 1 }))
+                .await
+                .unwrap_err(),
+            CACHE_DISABLED
+        );
+        assert_eq!(
+            server
+                .discard_command(Parameters(CommandArg { seq: 1 }))
+                .await
+                .unwrap_err(),
+            CACHE_DISABLED
+        );
+    }
+
+    #[test]
+    fn the_instructions_forbid_reporting_queued_changes_as_done() {
+        let server = EmailServer::new(Arc::new(Engine::default()));
+        let i = server
+            .get_info()
+            .instructions
+            .unwrap();
+        assert!(
+            i.contains("A queued change must NOT be reported to the user as done"),
+            "{i}"
+        );
+        assert!(i.contains("pending_commands"), "{i}");
     }
 
     #[test]

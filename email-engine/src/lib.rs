@@ -55,6 +55,7 @@ pub mod mail_server;
 pub mod mailboxes;
 pub mod messages;
 pub mod oauth;
+pub mod queued;
 pub mod secrets;
 pub mod sending;
 pub mod smtp;

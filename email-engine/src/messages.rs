@@ -5,12 +5,14 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, anyhow, bail};
 use mail_parser::{MessageParser, MimeHeaders};
 
+use crate::cache::queue::Op as QueuedOp;
 use crate::compose::{self, Attachment};
 use crate::config::{Account, Provider};
 use crate::engine::Engine;
 use crate::envelope::{Addr, GmailIds};
 use crate::imap;
 use crate::mail_server::{Connector, FlagOp, MailServer};
+use crate::queued::Mutation;
 
 /// One line of a message listing.
 #[derive(Debug, Clone)]
@@ -512,7 +514,8 @@ impl<C: Connector> Engine<C> {
     }
 
     /// Add and remove flags (friendly names or keywords, see [`normalize_flag`]).
-    /// Returns the IMAP flags added and removed.
+    /// Returns the IMAP flags added and removed, and how the change went (queued through the
+    /// cache, or [`Mutation::direct`]; see [`crate::queued`]).
     pub async fn update_flags(
         &self,
         account: &Account,
@@ -520,7 +523,7 @@ impl<C: Connector> Engine<C> {
         uids: &[u32],
         add: &[String],
         remove: &[String],
-    ) -> Result<(Vec<String>, Vec<String>)> {
+    ) -> Result<(Vec<String>, Vec<String>, Mutation)> {
         let add = add
             .iter()
             .map(|f| normalize_flag(f))
@@ -529,6 +532,20 @@ impl<C: Connector> Engine<C> {
             .iter()
             .map(|f| normalize_flag(f))
             .collect::<Result<Vec<_>>>()?;
+        if let Some(m) = self
+            .enqueue_for(account, mailbox, self.mutation_wait(), |uidvalidity| {
+                QueuedOp::SetFlags {
+                    mailbox: mailbox.to_owned(),
+                    uidvalidity,
+                    uids: uids.to_vec(),
+                    add: add.clone(),
+                    remove: remove.clone(),
+                }
+            })
+            .await?
+        {
+            return Ok((add, remove, m));
+        }
         self.with_session(account, Some(mailbox), async |s| {
             s.store_flags(uids, FlagOp::Add, &add)
                 .await?;
@@ -536,45 +553,73 @@ impl<C: Connector> Engine<C> {
                 .await
         })
         .await?;
-        Ok((add, remove))
+        Ok((add, remove, Mutation::direct()))
     }
 
     /// Move messages; `destination` may be a well-known name (see
-    /// [`Engine::resolve_mailbox`]). Returns the real destination mailbox.
+    /// [`Engine::resolve_mailbox`]). Returns the real destination mailbox and how the move
+    /// went.
     pub async fn move_messages(
         &self,
         account: &Account,
         mailbox: &str,
         uids: &[u32],
         destination: &str,
-    ) -> Result<String> {
+    ) -> Result<(String, Mutation)> {
         let dest = self
-            .resolve_mailbox(account, destination)
+            .resolve_destination(account, destination)
             .await?;
+        if let Some(m) = self
+            .enqueue_for(account, mailbox, self.mutation_wait(), |uidvalidity| {
+                QueuedOp::Move {
+                    from: mailbox.to_owned(),
+                    uidvalidity,
+                    uids: uids.to_vec(),
+                    to: dest.clone(),
+                }
+            })
+            .await?
+        {
+            return Ok((dest, m));
+        }
         self.with_session(account, Some(mailbox), async |s| {
             imap::move_messages(s, uids, &dest).await
         })
         .await?;
-        Ok(dest)
+        Ok((dest, Mutation::direct()))
     }
 
-    /// Copy messages (on Gmail this adds a label). Returns the real destination mailbox.
+    /// Copy messages (on Gmail this adds a label). Returns the real destination mailbox and
+    /// how the copy went.
     pub async fn copy_messages(
         &self,
         account: &Account,
         mailbox: &str,
         uids: &[u32],
         destination: &str,
-    ) -> Result<String> {
+    ) -> Result<(String, Mutation)> {
         let dest = self
-            .resolve_mailbox(account, destination)
+            .resolve_destination(account, destination)
             .await?;
+        if let Some(m) = self
+            .enqueue_for(account, mailbox, self.mutation_wait(), |uidvalidity| {
+                QueuedOp::Copy {
+                    from: mailbox.to_owned(),
+                    uidvalidity,
+                    uids: uids.to_vec(),
+                    to: dest.clone(),
+                }
+            })
+            .await?
+        {
+            return Ok((dest, m));
+        }
         self.with_session(account, Some(mailbox), async |s| {
             s.copy_uids(uids, &dest)
                 .await
         })
         .await?;
-        Ok(dest)
+        Ok((dest, Mutation::direct()))
     }
 
     /// Permanently delete messages (`\Deleted` + expunge of exactly these UIDs).
@@ -583,13 +628,26 @@ impl<C: Connector> Engine<C> {
         account: &Account,
         mailbox: &str,
         uids: &[u32],
-    ) -> Result<()> {
+    ) -> Result<Mutation> {
+        if let Some(m) = self
+            .enqueue_for(account, mailbox, self.mutation_wait(), |uidvalidity| {
+                QueuedOp::Expunge {
+                    mailbox: mailbox.to_owned(),
+                    uidvalidity,
+                    uids: uids.to_vec(),
+                }
+            })
+            .await?
+        {
+            return Ok(m);
+        }
         self.with_session(account, Some(mailbox), async |s| {
             s.store_flags(uids, FlagOp::Add, &["\\Deleted".into()])
                 .await?;
             imap::expunge_uids(s, uids).await
         })
-        .await
+        .await?;
+        Ok(Mutation::direct())
     }
 
     /// Gmail only: add and remove labels without moving the messages.
