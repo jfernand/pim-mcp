@@ -22,13 +22,13 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Result, bail};
 
 pub use apply::{LocalEffect, apply_local, edit_flags};
-pub use command::{Command, Op, State};
+pub use command::{Command, Op, Prepared, State, Target};
 pub use store::{MemQueue, QueueStore, Stored};
 
 use super::CacheTables;
 
 /// Error recorded on commands whose mailbox changed UIDVALIDITY under them.
-fn stale_error(mbox: &str, old: u32, new: u32) -> String {
+pub(super) fn stale_error(mbox: &str, old: u32, new: u32) -> String {
     format!("UIDVALIDITY of {mbox} changed from {old} to {new}; the UIDs no longer exist")
 }
 
@@ -50,11 +50,15 @@ pub struct Queue {
 }
 
 impl Queue {
-    /// Open the queue over `store`; numbering continues after the highest stored `seq`.
+    /// Open the queue over `store`; numbering continues after the highest `seq` ever handed
+    /// out (the store's high-water mark, or the highest stored `seq` if that is higher), so a
+    /// `seq` already reported to the agent is never reused.
     pub fn open(store: Arc<dyn QueueStore>) -> Result<Self> {
         let next = store
             .last_seq()?
-            .map_or(1, |s| s + 1);
+            .unwrap_or(0)
+            .max(store.seq_high_water()?)
+            + 1;
         Ok(Queue {
             store,
             next: Mutex::new(next),
@@ -81,10 +85,14 @@ impl Queue {
                 attempts: 0,
                 state: State::Pending,
                 not_before: 0,
+                prepared: None,
                 op,
             };
-            // Never reuse a seq, even if the insert failed after writing something.
+            // Never reuse a seq, even if a write below fails after writing something.
             *next += 1;
+            // The mark goes first: a crash before the insert only skips a seq.
+            self.store
+                .set_seq_high_water(command.seq)?;
             self.store
                 .insert(&command)?;
             command

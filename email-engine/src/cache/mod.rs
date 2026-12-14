@@ -14,6 +14,7 @@ pub mod memory;
 pub mod queue;
 pub mod search;
 pub mod sync;
+pub mod worker;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};

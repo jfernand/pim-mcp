@@ -40,6 +40,75 @@ impl FlagOp {
     }
 }
 
+/// How a server refused a command: a tagged `NO` (the command was understood but not carried
+/// out: missing mailbox, over quota, no permission) or `BAD` (the command was malformed or is
+/// not supported).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    No,
+    Bad,
+}
+
+/// A server's `NO` or `BAD` answer, as an error. Worded like async-imap's (`no response: …`,
+/// `bad response: …`). Implementations other than the real session (the fake) return it, so
+/// [`refusal`] can tell a refusal from a transport failure without matching on text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refused {
+    pub kind: Refusal,
+    pub text: String,
+}
+
+impl Refused {
+    pub fn no(text: impl std::fmt::Display) -> Self {
+        Refused {
+            kind: Refusal::No,
+            text: text.to_string(),
+        }
+    }
+
+    pub fn bad(text: impl std::fmt::Display) -> Self {
+        Refused {
+            kind: Refusal::Bad,
+            text: text.to_string(),
+        }
+    }
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.kind {
+            Refusal::No => write!(f, "no response: {}", self.text),
+            Refusal::Bad => write!(f, "bad response: {}", self.text),
+        }
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// Whether `err` is the server refusing a command (`NO` / `BAD`), as opposed to a failure to
+/// get an answer at all (I/O error, dropped connection, timeout, unparsable response).
+///
+/// Walks the error's chain (context added with `anyhow` keeps it) for a [`Refused`] or an
+/// [`async_imap::error::Error`]. async-imap's `Validate` (the command could not even be
+/// written, e.g. a mailbox name with a line break) counts as `BAD`: sending it again cannot
+/// help. Its `Append` (no continuation for APPEND) is ambiguous between a refusal and a dropped
+/// connection and is **not** a refusal, so a caller retries rather than giving up.
+pub fn refusal(err: &anyhow::Error) -> Option<Refusal> {
+    use async_imap::error::Error as ImapError;
+    err.chain()
+        .find_map(|cause| {
+            if let Some(r) = cause.downcast_ref::<Refused>() {
+                return Some(Some(r.kind));
+            }
+            match cause.downcast_ref::<ImapError>()? {
+                ImapError::No(_) => Some(Some(Refusal::No)),
+                ImapError::Bad(_) | ImapError::Validate(_) => Some(Some(Refusal::Bad)),
+                _ => Some(None),
+            }
+        })
+        .flatten()
+}
+
 /// What SELECT reports about the mailbox it opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SelectedMailbox {

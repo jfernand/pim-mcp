@@ -27,7 +27,7 @@ use crate::config::Account;
 use crate::envelope;
 use crate::imap::{Credential, MailboxInfo, SpecialUse, Summary};
 use crate::mail_server::{
-    Connector, FlagOp, FlagUpdate, MailServer, MailboxStatus, SelectedMailbox,
+    Connector, FlagOp, FlagUpdate, MailServer, MailboxStatus, Refused, SelectedMailbox,
 };
 
 mod search;
@@ -274,12 +274,12 @@ fn same_mailbox(a: &str, b: &str) -> bool {
 
 /// An error worded like async-imap's `NO` response.
 fn no(msg: impl std::fmt::Display) -> anyhow::Error {
-    anyhow!("no response: {msg}")
+    Refused::no(msg).into()
 }
 
 /// An error worded like async-imap's `BAD` response.
 fn bad(msg: impl std::fmt::Display) -> anyhow::Error {
-    anyhow!("bad response: {msg}")
+    Refused::bad(msg).into()
 }
 
 /// Worded like async-imap's `ConnectionLost`.
