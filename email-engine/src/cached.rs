@@ -362,6 +362,7 @@ impl<C: Connector> Engine<C> {
             return Ok(Some(FetchedMessage {
                 raw,
                 flags: flags.flags,
+                stale: synced.stale,
             }));
         }
         let (server_uidv, fetched) = self
@@ -383,7 +384,14 @@ impl<C: Connector> Engine<C> {
                         flags.push("\\Seen".into());
                     }
                 }
-                Ok((selected.uid_validity, FetchedMessage { raw, flags }))
+                Ok((
+                    selected.uid_validity,
+                    FetchedMessage {
+                        raw,
+                        flags,
+                        stale: None,
+                    },
+                ))
             })
             .await?;
         // Store only under the UIDVALIDITY the cache knows, and only for a cached message:
@@ -710,6 +718,37 @@ mod tests {
                 .unwrap()
                 .contains(&"\\Seen".to_string()),
             "peek"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cached_read_while_the_server_is_unreachable_is_marked_stale() {
+        let t = setup();
+        let fresh = t
+            .engine
+            .fetch_message(&t.account, "INBOX", 1, false)
+            .await
+            .unwrap();
+        assert!(
+            fresh
+                .stale
+                .is_none()
+        );
+        advance(120);
+        t.server
+            .fail_always(Op::Connect, Failure::Disconnect);
+        t.server
+            .fail_always(Op::Noop, Failure::Disconnect);
+        let cached = t
+            .engine
+            .fetch_message(&t.account, "INBOX", 1, false)
+            .await
+            .unwrap();
+        assert_eq!(cached.raw, fresh.raw);
+        assert!(
+            cached
+                .stale
+                .is_some()
         );
     }
 

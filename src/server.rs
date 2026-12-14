@@ -696,6 +696,11 @@ fn summary_json(s: &MessageSummary) -> Value {
     v
 }
 
+/// The `stale` note of a message read from the cache because syncing its mailbox failed.
+fn stale_read_note(why: &str) -> String {
+    format!("the server could not be reached to refresh ({why}); served from the local cache")
+}
+
 /// Say when a page came from the cache without the server, or covers only part of a mailbox.
 fn cache_notes(v: &mut Value, page: &MessagePage) {
     if let Some(why) = &page.stale {
@@ -1250,6 +1255,10 @@ impl EmailServer {
             .fetch_message(&account, &a.mailbox, a.uid, a.mark_read)
             .await
             .map_err(fail)?;
+        let stale = fetched
+            .stale
+            .clone()
+            .or(stale);
         let max = a
             .max_chars
             .unwrap_or(20_000);
@@ -1257,7 +1266,11 @@ impl EmailServer {
         if a.format == BodyFormat::Raw {
             let (body, truncated) =
                 truncate(String::from_utf8_lossy(&fetched.raw).into_owned(), max);
-            return done(json!({ "uid": a.uid, "raw": body, "truncated": truncated }));
+            let mut out = json!({ "uid": a.uid, "raw": body, "truncated": truncated });
+            if let Some(why) = stale {
+                out["stale"] = json!(stale_read_note(&why));
+            }
+            return done(out);
         }
         let view = MessageView::parse(&fetched.raw).map_err(fail)?;
         let body = match a.format {
@@ -1297,9 +1310,7 @@ impl EmailServer {
             "attachments": attachments,
         });
         if let Some(why) = stale {
-            out["stale"] = json!(format!(
-                "the server could not be reached to refresh ({why}); served from the local cache"
-            ));
+            out["stale"] = json!(stale_read_note(&why));
         }
         done(out)
     }

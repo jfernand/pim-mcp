@@ -89,6 +89,8 @@ pub struct SearchCriteria {
 pub struct FetchedMessage {
     pub raw: Vec<u8>,
     pub flags: Vec<String>,
+    /// Set when it was served from the local cache because syncing the mailbox failed: why.
+    pub stale: Option<String>,
 }
 
 /// A parsed message, for display.
@@ -451,7 +453,11 @@ impl<C: Connector> Engine<C> {
                 s.store_flags(&[uid], FlagOp::Add, &["\\Seen".into()])
                     .await?;
             }
-            Ok(FetchedMessage { raw, flags })
+            Ok(FetchedMessage {
+                raw,
+                flags,
+                stale: None,
+            })
         })
         .await
     }
