@@ -71,8 +71,16 @@ pub const CACHE_SCHEMA: Schema<'static> = Schema::new(&[
 /// JSON writes as an array of numbers.
 pub const COMMANDS: TableDef<u64, Command, Json> = TableDef::new(1, "commands", 1, Codec::new(LZ4));
 
-/// The queue store's tables. A change here needs a migration: the queue is never wiped.
-pub const QUEUE_SCHEMA: Schema<'static> = Schema::new(&[COMMANDS.info()]);
+/// The queue's own records, by name: [`SEQ_HIGH_WATER`].
+pub const QUEUE_META: TableDef<String, u64, Json> =
+    TableDef::new(2, "meta", 1, Codec::new(Compress::None));
+
+/// [`QUEUE_META`] key of the highest `seq` ever handed out.
+pub const SEQ_HIGH_WATER: &str = "seq_high_water";
+
+/// The queue store's tables. Adding a table needs nothing (an older store simply lacks it);
+/// changing one needs a migration: the queue is never wiped.
+pub const QUEUE_SCHEMA: Schema<'static> = Schema::new(&[COMMANDS.info(), QUEUE_META.info()]);
 
 /// Keys per write batch when deleting a range.
 const DELETE_CHUNK: usize = 1024;
@@ -745,6 +753,54 @@ impl DiskQueue {
 }
 
 impl QueueStore for DiskQueue {
+    fn seq_high_water(&self) -> Result<u64> {
+        Ok(self
+            .db
+            .table(&QUEUE_META)?
+            .get(&SEQ_HIGH_WATER.to_owned())?
+            .unwrap_or(0))
+    }
+
+    /// Read the mark with its version, and write the new one only if that version still holds
+    /// (`Cond::Version`, or `Cond::Absent` for the first): two concurrent raises can't let the
+    /// lower one win. Retried on a lost race.
+    fn set_seq_high_water(&self, seq: u64) -> Result<()> {
+        let key = SEQ_HIGH_WATER.to_owned();
+        let mut physical = QUEUE_META
+            .id()
+            .to_be_bytes()
+            .to_vec();
+        key.encode(&mut physical);
+        loop {
+            let cond = match self
+                .db
+                .engine()
+                .get_versioned(&physical)?
+            {
+                Some(v) => {
+                    let current: u64 = QUEUE_META
+                        .codec()
+                        .decode(&v.value)?;
+                    if current >= seq {
+                        return Ok(());
+                    }
+                    Cond::Version(v.version)
+                }
+                None => Cond::Absent,
+            };
+            let mut batch = self
+                .db
+                .batch();
+            batch
+                .check(&QUEUE_META, &key, cond)?
+                .put(&QUEUE_META, &key, &seq)?;
+            match batch.commit() {
+                Err(e) if condition_failed(&e) => continue,
+                r => return Ok(r?),
+            }
+        }
+    }
+
     fn last_seq(&self) -> Result<Option<u64>> {
         Ok(self
             .db

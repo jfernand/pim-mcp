@@ -333,6 +333,82 @@ fn queue_survives_reopen_with_its_versions() {
 }
 
 #[test]
+fn seq_high_water_survives_reopen_and_concurrent_raises() {
+    let (_t, dir) = tmp();
+    {
+        let q = Arc::new(DiskQueue::open(&dir).unwrap());
+        let threads: Vec<_> = (1..=8u64)
+            .map(|t| {
+                let q = q.clone();
+                std::thread::spawn(move || {
+                    for i in 0..50 {
+                        q.set_seq_high_water(t * 1000 + i)
+                            .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join()
+                .unwrap();
+        }
+        assert_eq!(
+            q.seq_high_water()
+                .unwrap(),
+            8049
+        );
+    }
+    let q = Arc::new(DiskQueue::open(&dir).unwrap());
+    assert_eq!(
+        q.seq_high_water()
+            .unwrap(),
+        8049
+    );
+    // The queue numbers after it, though no command is stored.
+    let queue = Queue::open(q).unwrap();
+    let e = queue
+        .enqueue(
+            "a",
+            Op::Expunge {
+                mailbox: "INBOX".into(),
+                uidvalidity: 7,
+                uids: vec![1],
+            },
+            &MemCache::new(),
+        )
+        .unwrap();
+    assert_eq!(
+        e.command
+            .seq,
+        8050
+    );
+}
+
+#[test]
+fn a_queue_written_before_the_meta_table_opens() {
+    let (_t, dir) = tmp();
+    const OLD: Schema<'static> = Schema::new(&[COMMANDS.info()]);
+    {
+        let db = Db::open(&dir, Options::default(), &OLD).unwrap();
+        db.table(&COMMANDS)
+            .unwrap()
+            .put(&3, &cmd(3, "a"))
+            .unwrap();
+    }
+    let q = DiskQueue::open(&dir).unwrap();
+    assert_eq!(
+        q.seq_high_water()
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        q.last_seq()
+            .unwrap(),
+        Some(3)
+    );
+}
+
+#[test]
 fn queue_refuses_another_schema_and_keeps_its_data() {
     let (_t, dir) = tmp();
     const COMMANDS_V0: TableDef<u64, Vec<u8>, Raw> =

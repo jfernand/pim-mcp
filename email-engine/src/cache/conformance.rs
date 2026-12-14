@@ -7,7 +7,7 @@
 use tempfile::TempDir;
 
 use super::disk::{DiskCache, DiskQueue};
-use super::queue::{Command, MemQueue, Op, QueueStore, State};
+use super::queue::{Command, MemQueue, Op, Prepared, QueueStore, State, Target};
 use super::{CacheTables, CachedMailboxInfo, CachedMessage, MailboxList, MailboxState, MemCache};
 use crate::envelope::{Addr, Envelope, FlagState, GmailIds};
 
@@ -142,6 +142,7 @@ macro_rules! queue_suite {
                 replace_is_compare_and_set,
                 delete_and_reinsert,
                 last_seq_is_the_highest,
+                seq_high_water_only_rises,
             ]
         );
     };
@@ -986,6 +987,7 @@ pub(crate) fn cmd(seq: u64, account: &str) -> Command {
         attempts: 0,
         state: State::Pending,
         not_before: 0,
+        prepared: None,
         op: Op::SetFlags {
             mailbox: "INBOX/Ü\0".into(),
             uidvalidity: 7,
@@ -1005,6 +1007,13 @@ fn append(seq: u64, account: &str) -> Command {
                 .repeat(500)
                 .into_bytes(),
         },
+        prepared: Some(Prepared {
+            targets: vec![Target {
+                uid: None,
+                message_id: "id@example.com".into(),
+                before: 1,
+            }],
+        }),
         ..cmd(seq, account)
     }
 }
@@ -1282,6 +1291,45 @@ fn last_seq_is_the_highest(q: &dyn QueueStore) {
         .unwrap();
     q.delete(3)
         .unwrap();
+    assert_eq!(
+        q.last_seq()
+            .unwrap(),
+        None
+    );
+}
+
+fn seq_high_water_only_rises(q: &dyn QueueStore) {
+    assert_eq!(
+        q.seq_high_water()
+            .unwrap(),
+        0
+    );
+    q.set_seq_high_water(5)
+        .unwrap();
+    q.set_seq_high_water(3)
+        .unwrap();
+    assert_eq!(
+        q.seq_high_water()
+            .unwrap(),
+        5
+    );
+    q.set_seq_high_water(u64::MAX - 1)
+        .unwrap();
+    assert_eq!(
+        q.seq_high_water()
+            .unwrap(),
+        u64::MAX - 1
+    );
+    // Independent of the commands stored.
+    q.insert(&cmd(1, "a"))
+        .unwrap();
+    q.delete(1)
+        .unwrap();
+    assert_eq!(
+        q.seq_high_water()
+            .unwrap(),
+        u64::MAX - 1
+    );
     assert_eq!(
         q.last_seq()
             .unwrap(),
