@@ -102,9 +102,10 @@ pub struct CachedMessage {
     pub flags: FlagState,
 }
 
-/// The cache's storage. Every method is synchronous and short; the on-disk implementation
-/// does no fsync on these writes (the cache is rebuildable), so callers may use it from async
-/// code. Every write is idempotent.
+/// The cache's storage. Every method is synchronous; the on-disk implementation does no fsync
+/// on these writes (the cache is rebuildable). Async callers may make single-record calls (a
+/// checkpoint, one message's flags) directly, but run scans (`uids`, `page`, search), bodies
+/// and clearing on the blocking pool ([`crate::cached::blocking`]). Every write is idempotent.
 ///
 /// `uidv` is the mailbox's UIDVALIDITY; records under another UIDVALIDITY are invisible to
 /// every read that takes one.

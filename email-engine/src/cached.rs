@@ -24,7 +24,7 @@ use crate::imap::Summary;
 use crate::mail_server::{Connector, FlagOp, MailServer};
 use crate::mailboxes::canonical_mailbox;
 use crate::messages::{
-    FetchedMessage, MessagePage, MessageView, Partial, SearchCriteria, summarize,
+    FetchedMessage, MessagePage, MessageSummary, MessageView, Partial, SearchCriteria, summarize,
 };
 
 /// The cache and queue an engine reads through, and (once [`Engine::start_worker`] has run)
@@ -269,88 +269,24 @@ impl<C: Connector> Engine<C> {
         let synced = self
             .ensure_synced(account, mailbox, false)
             .await?;
-        let uidv = synced
-            .state
-            .uidvalidity;
-        if synced
-            .state
-            .backfill_pending()
-        {
-            // Every UID at or above backfill_below is cached; the newest pages lie there.
-            let below = synced
+        let (tables, acct, mbox, state) = (
+            h.tables
+                .clone(),
+            account
+                .id
+                .clone(),
+            mailbox.to_owned(),
+            synced
                 .state
-                .backfill_below;
-            let complete = h
-                .tables
-                .uids(&account.id, mailbox, uidv)?
-                .into_iter()
-                .filter(|&u| u >= below)
-                .count();
-            if unread_only || offset.saturating_add(limit) > complete {
-                return Ok(None);
-            }
-            let page: Vec<CachedMessage> = h
-                .tables
-                .page(&account.id, mailbox, uidv, None, offset + limit)?
-                .into_iter()
-                .skip(offset)
-                .collect();
-            return Ok(Some(MessagePage {
-                total: synced
-                    .state
-                    .server_exists as usize,
-                messages: page
-                    .iter()
-                    .map(summary_of)
-                    .collect(),
-                stale: synced.stale,
-                partial: None,
-            }));
-        }
-        let (total, page) = if unread_only {
-            let unread: Vec<CachedMessage> = h
-                .tables
-                .page(&account.id, mailbox, uidv, None, usize::MAX)?
-                .into_iter()
-                .filter(|m| {
-                    !m.flags
-                        .has("\\Seen")
-                })
-                .collect();
-            let total = unread.len();
-            (
-                total,
-                unread
-                    .into_iter()
-                    .skip(offset)
-                    .take(limit)
-                    .collect::<Vec<_>>(),
-            )
-        } else {
-            let total = h
-                .tables
-                .uids(&account.id, mailbox, uidv)?
-                .len();
-            let page = h
-                .tables
-                .page(
-                    &account.id,
-                    mailbox,
-                    uidv,
-                    None,
-                    offset.saturating_add(limit),
-                )?
-                .into_iter()
-                .skip(offset)
-                .collect();
-            (total, page)
-        };
-        Ok(Some(MessagePage {
+                .clone(),
+        );
+        let listed = blocking(move || {
+            list_local(&*tables, &acct, &mbox, &state, unread_only, offset, limit)
+        })
+        .await?;
+        Ok(listed.map(|(total, messages)| MessagePage {
             total,
-            messages: page
-                .iter()
-                .map(summary_of)
-                .collect(),
+            messages,
             stale: synced.stale,
             partial: None,
         }))
@@ -385,10 +321,40 @@ impl<C: Connector> Engine<C> {
         {
             return Ok(None);
         }
-        let uidv = synced
-            .state
-            .uidvalidity;
-        let found = search_mailbox(&*h.tables, &account.id, mailbox, uidv, &local)?;
+        let (tables, acct, mbox, uidv) = (
+            h.tables
+                .clone(),
+            account
+                .id
+                .clone(),
+            mailbox.to_owned(),
+            synced
+                .state
+                .uidvalidity,
+        );
+        let (found, messages) = blocking(move || {
+            let found = search_mailbox(&*tables, &acct, &mbox, uidv, &local)?;
+            let mut messages = vec![];
+            for &uid in found
+                .uids
+                .iter()
+                .take(limit)
+            {
+                let (Some(envelope), Some(flags)) = (
+                    tables.envelope(&acct, &mbox, uidv, uid)?,
+                    tables.flags(&acct, &mbox, uidv, uid)?,
+                ) else {
+                    continue;
+                };
+                messages.push(summary_of(&CachedMessage {
+                    uid,
+                    envelope,
+                    flags,
+                }));
+            }
+            Ok((found, messages))
+        })
+        .await?;
         let partial = if found.complete() {
             None
         } else if synced
@@ -403,26 +369,6 @@ impl<C: Connector> Engine<C> {
                 of: found.candidates,
             })
         };
-        let mut messages = vec![];
-        for &uid in found
-            .uids
-            .iter()
-            .take(limit)
-        {
-            let (Some(envelope), Some(flags)) = (
-                h.tables
-                    .envelope(&account.id, mailbox, uidv, uid)?,
-                h.tables
-                    .flags(&account.id, mailbox, uidv, uid)?,
-            ) else {
-                continue;
-            };
-            messages.push(summary_of(&CachedMessage {
-                uid,
-                envelope,
-                flags,
-            }));
-        }
         Ok(Some(MessagePage {
             total: found
                 .uids
@@ -454,19 +400,29 @@ impl<C: Connector> Engine<C> {
         let uidv = synced
             .state
             .uidvalidity;
-        let acct = &account.id;
+        let (tables, acct, mbox) = (
+            h.tables
+                .clone(),
+            account
+                .id
+                .clone(),
+            mailbox.to_owned(),
+        );
         if !mark_read
-            && let Some(raw) = h
-                .tables
-                .body(acct, mailbox, uidv, uid)?
+            && let Some((raw, flags)) = blocking(move || {
+                let Some(raw) = tables.body(&acct, &mbox, uidv, uid)? else {
+                    return Ok(None);
+                };
+                let flags = tables
+                    .flags(&acct, &mbox, uidv, uid)?
+                    .unwrap_or_default();
+                Ok(Some((raw, flags.flags)))
+            })
+            .await?
         {
-            let flags = h
-                .tables
-                .flags(acct, mailbox, uidv, uid)?
-                .unwrap_or_default();
             return Ok(Some(FetchedMessage {
                 raw,
-                flags: flags.flags,
+                flags,
                 stale: synced.stale,
             }));
         }
@@ -501,30 +457,132 @@ impl<C: Connector> Engine<C> {
             .await?;
         // Store only under the UIDVALIDITY the cache knows, and only for a cached message:
         // a UID from another UIDVALIDITY names a different message.
-        if server_uidv == Some(uidv)
-            && let Some(mut flags) = h
-                .tables
-                .flags(acct, mailbox, uidv, uid)?
-        {
-            let text = MessageView::parse(&fetched.raw)
-                .map(|v| v.text)
-                .unwrap_or_default();
-            h.tables
-                .put_body(acct, mailbox, uidv, uid, &fetched.raw, &text)?;
-            if flags.flags != fetched.flags {
-                flags.flags = fetched
-                    .flags
-                    .clone();
+        if server_uidv == Some(uidv) {
+            let (tables, queue, acct, mbox) = (
                 h.tables
-                    .put_flags(acct, mailbox, uidv, uid, &flags)?;
-                // The server's flags predate any change still queued for this mailbox:
-                // re-apply those, as a sync does, so the cache keeps showing them.
+                    .clone(),
                 h.queue
-                    .replay_mailbox(&*h.tables, acct, mailbox, uidv)?;
-            }
+                    .clone(),
+                account
+                    .id
+                    .clone(),
+                mailbox.to_owned(),
+            );
+            let (raw, flags) = (
+                fetched
+                    .raw
+                    .clone(),
+                fetched
+                    .flags
+                    .clone(),
+            );
+            blocking(move || store_fetched(&*tables, &queue, &acct, &mbox, uidv, uid, &raw, flags))
+                .await?;
         }
         Ok(Some(fetched))
     }
+}
+
+/// Run cache or queue work on the blocking pool: store scans, body reads and writes, and the
+/// queue's fsynced writes would otherwise stall the async runtime's threads.
+pub(crate) async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| anyhow!("a cache task failed: {e}"))?
+}
+
+/// The page `cached_list` serves, as `(total, messages)`; `None` when it has to come from
+/// the server (see there).
+fn list_local(
+    tables: &dyn CacheTables,
+    acct: &str,
+    mailbox: &str,
+    state: &MailboxState,
+    unread_only: bool,
+    offset: usize,
+    limit: usize,
+) -> Result<Option<(usize, Vec<MessageSummary>)>> {
+    let uidv = state.uidvalidity;
+    let summaries = |page: Vec<CachedMessage>| {
+        page.iter()
+            .map(summary_of)
+            .collect::<Vec<_>>()
+    };
+    if state.backfill_pending() {
+        // Every UID at or above backfill_below is cached; the newest pages lie there.
+        let below = state.backfill_below;
+        let complete = tables
+            .uids(acct, mailbox, uidv)?
+            .into_iter()
+            .filter(|&u| u >= below)
+            .count();
+        if unread_only || offset.saturating_add(limit) > complete {
+            return Ok(None);
+        }
+        let page: Vec<CachedMessage> = tables
+            .page(acct, mailbox, uidv, None, offset + limit)?
+            .into_iter()
+            .skip(offset)
+            .collect();
+        return Ok(Some((state.server_exists as usize, summaries(page))));
+    }
+    if unread_only {
+        let unread: Vec<CachedMessage> = tables
+            .page(acct, mailbox, uidv, None, usize::MAX)?
+            .into_iter()
+            .filter(|m| {
+                !m.flags
+                    .has("\\Seen")
+            })
+            .collect();
+        let total = unread.len();
+        let page = unread
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .collect();
+        return Ok(Some((total, summaries(page))));
+    }
+    let total = tables
+        .uids(acct, mailbox, uidv)?
+        .len();
+    let page = tables
+        .page(acct, mailbox, uidv, None, offset.saturating_add(limit))?
+        .into_iter()
+        .skip(offset)
+        .collect();
+    Ok(Some((total, summaries(page))))
+}
+
+/// Store a message read from the server: its body and text, and its flags when they
+/// changed (then re-applying the mailbox's queued commands, whose changes the server's flags
+/// predate). Only for a message already cached under `uidv`.
+#[allow(clippy::too_many_arguments)]
+fn store_fetched(
+    tables: &dyn CacheTables,
+    queue: &Queue,
+    acct: &str,
+    mailbox: &str,
+    uidv: u32,
+    uid: u32,
+    raw: &[u8],
+    server_flags: Vec<String>,
+) -> Result<()> {
+    let Some(mut flags) = tables.flags(acct, mailbox, uidv, uid)? else {
+        return Ok(());
+    };
+    let text = MessageView::parse(raw)
+        .map(|v| v.text)
+        .unwrap_or_default();
+    tables.put_body(acct, mailbox, uidv, uid, raw, &text)?;
+    if flags.flags != server_flags {
+        flags.flags = server_flags;
+        tables.put_flags(acct, mailbox, uidv, uid, &flags)?;
+        queue.replay_mailbox(tables, acct, mailbox, uidv)?;
+    }
+    Ok(())
 }
 
 fn summary_of(m: &CachedMessage) -> crate::messages::MessageSummary {

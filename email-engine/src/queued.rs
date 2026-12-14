@@ -27,7 +27,7 @@ use anyhow::{Result, anyhow, bail};
 use crate::cache::MailboxState;
 use crate::cache::queue::{Command, Op, State, apply_local};
 use crate::cache::worker::{CommandStatus, Hooks, Worker, WorkerConfig};
-use crate::cached::{CacheHandle, Synced};
+use crate::cached::{CacheHandle, Synced, blocking};
 use crate::config::Account;
 use crate::engine::Engine;
 use crate::mail_server::Connector;
@@ -192,9 +192,17 @@ impl<C: Connector> Engine<C> {
             .worker()
             .ok_or_else(|| anyhow!("no command worker is running"))?;
         // A failed local apply is repaired by the next replay; the command is queued anyway.
-        let enqueued = h
-            .queue
-            .enqueue(&account.id, op, &*h.tables)?;
+        let (queue, tables, acct) = (
+            h.queue
+                .clone(),
+            h.tables
+                .clone(),
+            account
+                .id
+                .clone(),
+        );
+        // The store write is fsynced: off the async threads.
+        let enqueued = blocking(move || queue.enqueue(&acct, op, &*tables)).await?;
         let seq = enqueued
             .command
             .seq;
