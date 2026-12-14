@@ -3,7 +3,10 @@
 //! Header, flag and date criteria are answered from the `envelopes` and `flags` tables.
 //! Body-text criteria (`body`, and `text` where the headers do not already match) need the
 //! `text` table, which only holds messages that have been read, so the answer can be
-//! incomplete. [`search_mailbox`] reports how complete it is and the caller applies the
+//! incomplete. A `text` criterion the headers do not match is decided locally only by a hit
+//! in the extracted text: IMAP `TEXT` also covers every header and the raw body (HTML,
+//! attachment names), so a local miss leaves the message undecided and the search goes to
+//! the server (or is partial offline). [`search_mailbox`] reports how complete it is and the caller applies the
 //! plan's rule:
 //!
 //! | Situation | Behaviour |
@@ -14,7 +17,8 @@
 //!
 //! Matching follows IMAP SEARCH: case-insensitive substrings; `from` / `to` match the display
 //! name or the address; `since` / `before` compare the arrival (internal) date's calendar day,
-//! in UTC.
+//! in UTC: the server compares it in INTERNALDATE's own zone, which the cache does not keep,
+//! so a message arriving near midnight can fall on the neighbouring day. Accepted.
 
 use anyhow::Result;
 use chrono::NaiveDate;
@@ -153,17 +157,29 @@ impl LocalCriteria {
     }
 
     /// Whether the body-text criteria hold for `text` (the message's extracted plain text),
-    /// given whether `text` already matched in the headers.
-    fn matches_body(&self, text: &str, text_in_headers: bool) -> bool {
+    /// given whether `text` already matched in the headers; `None` when the cache cannot
+    /// decide. A `body` miss is a definite no. A `text` miss is not: IMAP `TEXT` also covers
+    /// headers the envelope does not keep and the raw body (HTML markup, attachment names),
+    /// none of which the extracted text holds, so only a hit is conclusive.
+    fn decide_body(&self, text: &str, text_in_headers: bool) -> Option<bool> {
         let lower = text.to_lowercase();
-        self.body
+        if !self
+            .body
             .as_ref()
             .is_none_or(|n| lower.contains(n.as_str()))
-            && (text_in_headers
-                || self
-                    .text
-                    .as_ref()
-                    .is_none_or(|n| lower.contains(n.as_str())))
+        {
+            return Some(false);
+        }
+        if text_in_headers
+            || self
+                .text
+                .as_ref()
+                .is_none_or(|n| lower.contains(n.as_str()))
+        {
+            Some(true)
+        } else {
+            None
+        }
     }
 }
 
@@ -220,22 +236,28 @@ pub fn search_mailbox(
     {
         out.candidates += 1;
         let in_headers = criteria.text_matches_headers(m);
-        let needs_text = criteria
+        if criteria
             .body
-            .is_some()
-            || !in_headers;
-        if !needs_text {
+            .is_none()
+            && in_headers
+        {
             out.searched += 1;
             out.uids
                 .push(m.uid);
             continue;
         }
-        if let Some(text) = cache.text(acct, mbox, uidv, m.uid)? {
-            out.searched += 1;
-            if criteria.matches_body(&text, in_headers) {
+        let Some(text) = cache.text(acct, mbox, uidv, m.uid)? else {
+            continue;
+        };
+        match criteria.decide_body(&text, in_headers) {
+            Some(true) => {
+                out.searched += 1;
                 out.uids
                     .push(m.uid);
             }
+            Some(false) => out.searched += 1,
+            // Undecided: only the server can tell.
+            None => {}
         }
     }
     Ok(out)
@@ -442,7 +464,29 @@ mod tests {
             },
         );
         assert_eq!(r.uids, vec![2, 1]);
-        assert!(r.complete());
+        assert_eq!(
+            (r.searched, r.candidates),
+            (2, 3),
+            "a miss in the extracted text is not conclusive for TEXT"
+        );
+        assert!(!r.complete());
+        let r = run(
+            &c,
+            SearchCriteria {
+                text: Some("invoice".into()),
+                body: Some("absent".into()),
+                ..Default::default()
+            },
+        );
+        assert!(
+            r.uids
+                .is_empty()
+        );
+        assert_eq!(
+            (r.searched, r.candidates),
+            (2, 3),
+            "a body miss is conclusive"
+        );
     }
 
     #[test]
