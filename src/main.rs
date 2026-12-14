@@ -11,8 +11,25 @@ const USAGE: &str = "usage: email-mcp               serve MCP over stdio
        email-mcp --describe    print the server instructions and every tool, for review
        email-mcp --describe --json   the same, as JSON";
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    // Every thread that polls engine futures, the main one included, gets a large stack: a
+    // hostile message's deeply nested BODYSTRUCTURE would otherwise overflow it (see
+    // email_engine::RECOMMENDED_STACK_SIZE).
+    std::thread::Builder::new()
+        .name("email-mcp".into())
+        .stack_size(email_engine::RECOMMENDED_STACK_SIZE)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .thread_stack_size(email_engine::RECOMMENDED_STACK_SIZE)
+                .build()?
+                .block_on(run())
+        })?
+        .join()
+        .map_err(|_| anyhow::anyhow!("the main thread panicked"))?
+}
+
+async fn run() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args()
         .skip(1)
         .collect();

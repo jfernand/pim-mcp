@@ -1321,3 +1321,29 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod stack_tests {
+    /// A BODYSTRUCTURE nested `depth` levels deep, as a hostile message could produce.
+    fn nested(depth: usize) -> Vec<u8> {
+        let mut bs = String::from("(\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1)");
+        for _ in 0..depth {
+            bs = format!("({bs} \"MIXED\")");
+        }
+        format!("* 1 FETCH (UID 1 BODYSTRUCTURE {bs})\r\n").into_bytes()
+    }
+
+    /// Far deeper than any server allows (Dovecot caps MIME nesting at 100) still parses on a
+    /// thread with the recommended stack, even in a debug build, where frames are largest.
+    #[test]
+    fn deep_nesting_fits_the_recommended_stack() {
+        let summary = std::thread::Builder::new()
+            .stack_size(crate::RECOMMENDED_STACK_SIZE)
+            .spawn(|| super::parse_fetch_response(&nested(1000)))
+            .unwrap()
+            .join()
+            .expect("no stack overflow")
+            .unwrap();
+        assert_eq!(summary.uid, 1);
+    }
+}

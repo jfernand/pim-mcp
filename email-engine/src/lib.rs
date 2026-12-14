@@ -35,6 +35,16 @@ mod engine;
 #[cfg(test)]
 mod engine_tests;
 pub mod envelope;
+
+/// The stack size every thread that runs engine futures should have: 64 MiB.
+///
+/// async-imap parses each response with imap-proto, whose BODYSTRUCTURE parser recurses once
+/// per MIME nesting level, so a message nested deeply enough overflows the stack and aborts
+/// the process, before the engine sees the response. Measured on a release build: tokio's
+/// default 2 MiB stack holds about 370 levels, 64 MiB about 12,000 (debug builds about a
+/// sixth of that). Servers cap MIME nesting far lower (Dovecot at 100). Stack pages are
+/// committed only when used, so the cost is address space.
+pub const RECOMMENDED_STACK_SIZE: usize = 64 << 20;
 pub mod error;
 #[cfg(any(test, feature = "test-util"))]
 pub mod fake;

@@ -131,6 +131,16 @@ The cheapest gains are pure functions that already exist and carry real risk. In
   tests for the network-facing layers.
 ]
 
+#callout(kind: "ok", "Progress — 2026-12-14")[
+  Done: CI (rustfmt, clippy, tests on Linux and macOS, an MSRV 1.89 job on the committed lock
+  file) and a #cd[--describe] snapshot test\; the #cd[MailServer] trait with an in-memory fake
+  that injects failures, and engine tests against it (cache plan step 3.1) — line coverage
+  about 60 %, of which the fake is a part\; summaries parsed into #cd[Envelope] / #cd[FlagState]
+  (step 3.2)\; every thread that polls engine futures runs on a 64 MiB stack, because a deeply
+  nested BODYSTRUCTURE overflows imap-proto's recursive parser. Still open: SMTP sending is
+  untested, and the real #cd[MailServer] implementation is exercised only against live servers.
+]
+
 + Fix the #cd[EXPUNGE] fallback and add command timeouts (§ 2).
 + Add CI with an MSRV job.
 + Library split, then the #cd[server/] module split.
