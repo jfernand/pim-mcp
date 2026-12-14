@@ -246,6 +246,35 @@ async fn flags_are_done_visible_at_once_and_on_the_server() {
 }
 
 #[tokio::test]
+async fn inbox_in_any_case_queues_against_inbox() {
+    let t = setup();
+    t.list("inbox")
+        .await;
+    let (_, _, m) = t
+        .engine
+        .update_flags(&t.account, "Inbox", &[2], &strings(&["starred"]), &[])
+        .await
+        .unwrap();
+    assert_eq!(m.status, CommandStatus::Done);
+    assert!(has(
+        &t.server
+            .flags("INBOX", 2)
+            .unwrap(),
+        "\\Flagged"
+    ));
+    assert!(has(&t.cached_flags(2), "\\Flagged"));
+    assert_eq!(
+        t.cache
+            .mailboxes(
+                &t.account
+                    .id
+            )
+            .unwrap(),
+        strings(&["INBOX"])
+    );
+}
+
+#[tokio::test]
 async fn move_is_done_gone_from_the_source_and_shown_in_the_destination() {
     let t = setup();
     t.list("Archive")

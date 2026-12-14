@@ -31,7 +31,7 @@ use crate::cached::{CacheHandle, Synced};
 use crate::config::Account;
 use crate::engine::Engine;
 use crate::mail_server::Connector;
-use crate::mailboxes::special_name;
+use crate::mailboxes::{canonical_mailbox, special_name};
 
 /// How a mutating operation ended, as a tool reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,6 +159,7 @@ impl<C: Connector> Engine<C> {
         wait: Option<Duration>,
         build: impl FnOnce(u32) -> Op,
     ) -> Result<Option<Mutation>> {
+        let mailbox = canonical_mailbox(mailbox);
         if !self.queued_mode() {
             return Ok(None);
         }
@@ -388,6 +389,7 @@ impl<C: Connector> Engine<C> {
     /// the checkpoint's HIGHESTMODSEQ is forgotten first, since an undone local flag change
     /// leaves the server's MODSEQ where it was and an incremental flag fetch would miss it.
     pub async fn resync_from_server(&self, account: &Account, mailbox: &str) -> Result<Synced> {
+        let mailbox = canonical_mailbox(mailbox);
         let h = self.cache_required()?;
         if let Some(mut state) = h
             .tables
@@ -508,7 +510,7 @@ impl<C: Connector> Hooks for EngineHooks<C> {
         ) else {
             return;
         };
-        let (account, mailbox) = (account.to_owned(), mailbox.to_owned());
+        let (account, mailbox) = (account.to_owned(), canonical_mailbox(mailbox).to_owned());
         rt.spawn(async move {
             if let Ok(a) = engine
                 .account(Some(&account))
@@ -531,6 +533,7 @@ impl<C: Connector> Hooks for EngineHooks<C> {
         let Some(h) = engine.cache_handle() else {
             return;
         };
+        let mailbox = canonical_mailbox(mailbox);
         if let Ok(Some(mut state)) = h
             .tables
             .mailbox_state(account, mailbox)

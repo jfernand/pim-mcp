@@ -39,6 +39,18 @@ pub fn special_name(name: &str) -> Option<SpecialUse> {
     }
 }
 
+/// `name`, with INBOX in its canonical spelling: IMAP's INBOX is case-insensitive, so
+/// "inbox" and "Inbox" name it too. Every other name is case-sensitive and returned as is.
+/// The cache and queue key mailboxes by name, so names are canonicalized before they reach
+/// either.
+pub fn canonical_mailbox(name: &str) -> &str {
+    if name.eq_ignore_ascii_case("INBOX") {
+        "INBOX"
+    } else {
+        name
+    }
+}
+
 impl<C: Connector> Engine<C> {
     /// All mailboxes, with message and unread counts if `with_counts` (one STATUS each).
     pub async fn list_mailboxes(
@@ -113,7 +125,7 @@ impl<C: Connector> Engine<C> {
     /// mailbox with exactly that name exists; any other name is returned as is.
     pub async fn resolve_mailbox(&self, account: &Account, name: &str) -> Result<String> {
         let Some(kind) = special_name(name) else {
-            return Ok(name.to_owned());
+            return Ok(canonical_mailbox(name).to_owned());
         };
         if kind == SpecialUse::Trash
             && let Some(t) = &account.trash_mailbox
@@ -150,5 +162,14 @@ mod tests {
         assert_eq!(special_name("drafts"), Some(SpecialUse::Drafts));
         assert_eq!(special_name("INBOX"), None);
         assert_eq!(special_name("Trash/2026"), None);
+    }
+
+    #[test]
+    fn only_inbox_is_canonicalized() {
+        assert_eq!(canonical_mailbox("inbox"), "INBOX");
+        assert_eq!(canonical_mailbox("Inbox"), "INBOX");
+        assert_eq!(canonical_mailbox("INBOX"), "INBOX");
+        assert_eq!(canonical_mailbox("Inbox/Sub"), "Inbox/Sub");
+        assert_eq!(canonical_mailbox("Archive"), "Archive");
     }
 }

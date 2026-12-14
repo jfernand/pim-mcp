@@ -20,6 +20,7 @@ use crate::config::Account;
 use crate::engine::Engine;
 use crate::imap::Summary;
 use crate::mail_server::{Connector, FlagOp, MailServer};
+use crate::mailboxes::canonical_mailbox;
 use crate::messages::{
     FetchedMessage, MessagePage, MessageView, Partial, SearchCriteria, summarize,
 };
@@ -106,6 +107,7 @@ impl<C: Connector> Engine<C> {
         mailbox: &str,
         force: bool,
     ) -> Result<Synced> {
+        let mailbox = canonical_mailbox(mailbox);
         let h = self
             .cache_handle()
             .ok_or_else(|| anyhow!("the local cache is disabled"))?;
@@ -165,6 +167,7 @@ impl<C: Connector> Engine<C> {
         offset: usize,
         limit: usize,
     ) -> Result<Option<MessagePage>> {
+        let mailbox = canonical_mailbox(mailbox);
         let Some(h) = self.cache_handle() else {
             return Ok(None);
         };
@@ -271,6 +274,7 @@ impl<C: Connector> Engine<C> {
         criteria: &SearchCriteria,
         limit: usize,
     ) -> Result<Option<MessagePage>> {
+        let mailbox = canonical_mailbox(mailbox);
         let Some(h) = self.cache_handle() else {
             return Ok(None);
         };
@@ -345,6 +349,7 @@ impl<C: Connector> Engine<C> {
         uid: u32,
         mark_read: bool,
     ) -> Result<Option<FetchedMessage>> {
+        let mailbox = canonical_mailbox(mailbox);
         let Some(h) = self.cache_handle() else {
             return Ok(None);
         };
@@ -634,6 +639,42 @@ mod tests {
             .unwrap();
         assert_eq!(uids(&page), vec![3, 1]);
         assert_eq!(page.total, 2);
+    }
+
+    #[tokio::test]
+    async fn inbox_in_any_case_is_one_cached_mailbox() {
+        let t = setup();
+        let page = t
+            .engine
+            .list_messages(&t.account, "inbox", false, 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(uids(&page), vec![3, 2, 1]);
+        t.server
+            .clear_calls();
+        let page = t
+            .engine
+            .list_messages(&t.account, "Inbox", false, 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(uids(&page), vec![3, 2, 1]);
+        assert_eq!(
+            t.server
+                .count(Op::Search)
+                + t.server
+                    .count(Op::FetchSummaries),
+            0,
+            "served from the INBOX already synced"
+        );
+        assert_eq!(
+            t.cache
+                .mailboxes(
+                    &t.account
+                        .id
+                )
+                .unwrap(),
+            vec!["INBOX".to_string()]
+        );
     }
 
     #[tokio::test]

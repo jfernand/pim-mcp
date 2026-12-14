@@ -110,6 +110,7 @@ impl<C: Connector> Engine<C> {
             }
         }
         if let Some((mailbox, uid)) = answered {
+            let mailbox = crate::mailboxes::canonical_mailbox(mailbox);
             // Best effort, and not waited for: the send already succeeded.
             let queued = self
                 .enqueue_for(account, mailbox, None, |uidvalidity| QueuedOp::SetFlags {

@@ -12,6 +12,7 @@ use crate::engine::Engine;
 use crate::envelope::{Addr, GmailIds};
 use crate::imap;
 use crate::mail_server::{Connector, FlagOp, MailServer};
+use crate::mailboxes::canonical_mailbox;
 use crate::queued::Mutation;
 
 /// One line of a message listing.
@@ -530,6 +531,7 @@ impl<C: Connector> Engine<C> {
         add: &[String],
         remove: &[String],
     ) -> Result<(Vec<String>, Vec<String>, Mutation)> {
+        let mailbox = canonical_mailbox(mailbox);
         let add = add
             .iter()
             .map(|f| normalize_flag(f))
@@ -572,6 +574,7 @@ impl<C: Connector> Engine<C> {
         uids: &[u32],
         destination: &str,
     ) -> Result<(String, Mutation)> {
+        let mailbox = canonical_mailbox(mailbox);
         let dest = self
             .resolve_destination(account, destination)
             .await?;
@@ -604,6 +607,7 @@ impl<C: Connector> Engine<C> {
         uids: &[u32],
         destination: &str,
     ) -> Result<(String, Mutation)> {
+        let mailbox = canonical_mailbox(mailbox);
         let dest = self
             .resolve_destination(account, destination)
             .await?;
@@ -635,6 +639,7 @@ impl<C: Connector> Engine<C> {
         mailbox: &str,
         uids: &[u32],
     ) -> Result<Mutation> {
+        let mailbox = canonical_mailbox(mailbox);
         if let Some(m) = self
             .enqueue_for(account, mailbox, self.mutation_wait(), |uidvalidity| {
                 QueuedOp::Expunge {
