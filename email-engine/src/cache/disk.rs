@@ -569,6 +569,18 @@ impl CacheTables for DiskCache {
             .collect())
     }
 
+    /// One range query on `flags` (a flags record exists exactly when its envelope does).
+    fn unread_count(&self, acct: &str, mbox: &str, uidv: u32) -> Result<u32> {
+        Ok(self
+            .db
+            .table(&FLAGS)?
+            .range(msg_key(acct, mbox, uidv, 0)..=msg_key(acct, mbox, uidv, u32::MAX))
+            .entries()?
+            .iter()
+            .filter(|(_, f)| !f.has("\\Seen"))
+            .count() as u32)
+    }
+
     /// A reverse range query on `envelopes` below `before`, limited; then one forward range
     /// query on `flags` over the same UIDs (instead of a get per row).
     fn page(

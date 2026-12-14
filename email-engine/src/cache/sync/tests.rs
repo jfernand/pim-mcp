@@ -377,6 +377,48 @@ async fn flag_changes_without_condstore_diff_all_flags() {
 }
 
 #[tokio::test]
+async fn flags_without_condstore_are_read_in_chunks() {
+    let n = FLAGS_CHUNK as u32 + 3;
+    let s = FakeServer::new();
+    no_condstore(&s);
+    for i in 1..=n {
+        s.add_message_with(
+            INBOX,
+            format!("Message-ID: <{i}@x>\r\nSubject: {i}\r\n\r\nb\r\n"),
+            &["\\Seen"],
+            date(1),
+        );
+    }
+    let c = MemCache::new();
+    sync(&s, &c).await;
+    // One change in each chunk.
+    store(&s, &[1], FlagOp::Remove, &["\\Seen"]).await;
+    store(&s, &[n], FlagOp::Add, &["\\Flagged"]).await;
+    s.clear_calls();
+    let r = sync(&s, &c).await;
+    assert_eq!(s.count(Op::FetchFlags), 2);
+    assert_eq!(r.flags_updated, 2);
+    assert_eq!(
+        r.state
+            .unread,
+        1
+    );
+    assert!(
+        c.flags(
+            A,
+            INBOX,
+            r.state
+                .uidvalidity,
+            n
+        )
+        .unwrap()
+        .unwrap()
+        .has("\\Flagged")
+    );
+    assert_mirrors(&s, &c);
+}
+
+#[tokio::test]
 async fn condstore_appearing_or_vanishing_between_syncs() {
     let s = server(4);
     no_condstore(&s);

@@ -297,6 +297,18 @@ impl CacheTables for MemCache {
             .collect())
     }
 
+    fn unread_count(&self, acct: &str, mbox: &str, uidv: u32) -> Result<u32> {
+        let t = self.lock();
+        Ok(t.envelopes
+            .range(key(acct, mbox, uidv, 0)..=key(acct, mbox, uidv, u32::MAX))
+            .filter(|(k, _)| {
+                !t.flags
+                    .get(*k)
+                    .is_some_and(|f| f.has("\\Seen"))
+            })
+            .count() as u32)
+    }
+
     fn page(
         &self,
         acct: &str,

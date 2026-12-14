@@ -119,6 +119,7 @@ macro_rules! cache_suite {
                 put_flags_needs_the_envelope,
                 bodies_and_texts,
                 remove_messages,
+                unread_count,
                 clear_mailbox_except_keeps_one_uidvalidity,
                 clear_mailbox_except_edge_uidvalidities,
                 clear_mailbox_entirely,
@@ -773,6 +774,42 @@ fn remove_messages(c: &dyn CacheTables) {
     c.remove_messages("a", "INBOX", 7, &[50])
         .unwrap();
     assert_gone(c, "a", "INBOX", 7, 50);
+}
+
+fn unread_count(c: &dyn CacheTables) {
+    assert_eq!(
+        c.unread_count("a", "INBOX", 7)
+            .unwrap(),
+        0
+    );
+    fill(c, "a", "INBOX", 7, &[1, 2, 3, 4]);
+    fill(c, "a", "INBOX", 8, &[1]);
+    fill(c, "a", "INBOX/Sub", 7, &[1]);
+    let unseen = FlagState {
+        flags: strs(&["\\Flagged"]),
+        modseq: None,
+        gmail_labels: vec![],
+    };
+    for uid in [2, 4] {
+        c.put_flags("a", "INBOX", 7, uid, &unseen)
+            .unwrap();
+    }
+    c.put_flags("a", "INBOX", 8, 1, &unseen)
+        .unwrap();
+    c.put_flags("a", "INBOX/Sub", 7, 1, &unseen)
+        .unwrap();
+    assert_eq!(
+        c.unread_count("a", "INBOX", 7)
+            .unwrap(),
+        2
+    );
+    c.remove_messages("a", "INBOX", 7, &[4])
+        .unwrap();
+    assert_eq!(
+        c.unread_count("a", "INBOX", 7)
+            .unwrap(),
+        1
+    );
 }
 
 fn neighbours(c: &dyn CacheTables) {

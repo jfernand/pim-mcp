@@ -29,13 +29,16 @@ use super::queue::Queue;
 use super::{CacheTables, CachedMailboxInfo, CachedMessage, MailboxList, MailboxState};
 use crate::envelope::FlagState;
 use crate::imap::MailboxInfo;
-use crate::mail_server::MailServer;
+use crate::mail_server::{FlagUpdate, MailServer};
 
 #[cfg(test)]
 mod tests;
 
 /// Messages per summary FETCH, by default.
 pub const DEFAULT_CHUNK: usize = 500;
+/// Cached messages per flags FETCH when a sync reads every message's flags (servers without
+/// CONDSTORE): the mailbox is read and written back a chunk at a time, never whole.
+pub const FLAGS_CHUNK: usize = 5000;
 
 /// How a sync fetches.
 #[derive(Debug, Clone, Copy)]
@@ -304,26 +307,24 @@ where
         let since = p
             .highest_modseq
             .filter(|_| highest_modseq.is_some());
-        if since.is_none() || since != highest_modseq {
-            for u in server
-                .fetch_flags(since)
-                .await?
+        if let Some(since) = since {
+            if Some(since) != highest_modseq {
+                let changed = server
+                    .fetch_flags(Some(since))
+                    .await?;
+                report.flags_updated += update_flags(cache, acct, mbox, uidv, changed)?;
+            }
+        } else {
+            // Every cached message's flags, a chunk of UIDs at a time, so neither the request
+            // nor the answer holds the whole mailbox.
+            for uids in cache
+                .uids(acct, mbox, uidv)?
+                .chunks(FLAGS_CHUNK)
             {
-                let Some(old) = cache.flags(acct, mbox, uidv, u.uid)? else {
-                    continue;
-                };
-                // FlagUpdate carries no Gmail labels: keep the cached ones.
-                let new = FlagState {
-                    flags: u.flags,
-                    modseq: u.modseq,
-                    gmail_labels: old
-                        .gmail_labels
-                        .clone(),
-                };
-                if !same_flags(&old, &new) {
-                    cache.put_flags(acct, mbox, uidv, u.uid, &new)?;
-                    report.flags_updated += 1;
-                }
+                let got = server
+                    .fetch_flags_of(uids)
+                    .await?;
+                report.flags_updated += update_flags(cache, acct, mbox, uidv, got)?;
             }
         }
     }
@@ -336,21 +337,15 @@ where
 
     replay.replay(cache, acct, mbox, uidv)?;
 
-    let uids = cache.uids(acct, mbox, uidv)?;
-    let mut unread = 0;
-    for &uid in &uids {
-        if !cache
-            .flags(acct, mbox, uidv, uid)?
-            .is_some_and(|f| f.has("\\Seen"))
-        {
-            unread += 1;
-        }
-    }
+    let exists = cache
+        .uids(acct, mbox, uidv)?
+        .len() as u32;
+    let unread = cache.unread_count(acct, mbox, uidv)?;
     let state = MailboxState {
         uidvalidity: uidv,
         uidnext,
         highest_modseq,
-        exists: uids.len() as u32,
+        exists,
         unread,
         last_sync: now,
         server_exists: sel.exists,
@@ -359,6 +354,36 @@ where
     cache.put_mailbox_state(acct, mbox, &state)?;
     report.state = state;
     Ok(report)
+}
+
+/// Write the flags of `updates` that differ from the cached ones (of cached messages only).
+/// Returns how many were rewritten.
+fn update_flags(
+    cache: &dyn CacheTables,
+    acct: &str,
+    mbox: &str,
+    uidv: u32,
+    updates: Vec<FlagUpdate>,
+) -> Result<usize> {
+    let mut n = 0;
+    for u in updates {
+        let Some(old) = cache.flags(acct, mbox, uidv, u.uid)? else {
+            continue;
+        };
+        // FlagUpdate carries no Gmail labels: keep the cached ones.
+        let new = FlagState {
+            flags: u.flags,
+            modseq: u.modseq,
+            gmail_labels: old
+                .gmail_labels
+                .clone(),
+        };
+        if !same_flags(&old, &new) {
+            cache.put_flags(acct, mbox, uidv, u.uid, &new)?;
+            n += 1;
+        }
+    }
+    Ok(n)
 }
 
 /// Flags compared as sets (servers need not keep their order), MODSEQ exactly.
