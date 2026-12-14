@@ -12,6 +12,7 @@
 
 pub mod memory;
 pub mod queue;
+pub mod search;
 pub mod sync;
 
 use anyhow::Result;
