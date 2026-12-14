@@ -2,9 +2,11 @@
 //!
 //! When the engine has a [`CacheHandle`] ([`Engine::with_cache`]), listing, searching and
 //! reading go through the cache: the mailbox is synced first if its last sync is older than
-//! the freshness interval (or when forced), and the answer comes from the cached tables. If
-//! the server cannot be reached but the mailbox was synced before, the cached data is served
-//! and marked stale. Without a handle every read goes to the server, exactly as before.
+//! the freshness interval, it is marked stale ([`CacheHandle::mark_stale`]: changed on the
+//! server behind the cache's back), or when forced, and the answer comes from the cached
+//! tables. If the sync fails but the mailbox was synced before, the cached data is served and
+//! marked stale — unless the account is not logged in or its credentials were refused, which
+//! is an error. Without a handle every read goes to the server, exactly as before.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
