@@ -3,7 +3,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use async_imap::imap_proto::{Response, Status};
+use async_imap::imap_proto::rfc4315::UidSetMember;
+use async_imap::imap_proto::{Outcome, Response, ResponseCode, Status};
 use async_imap::types::{Fetch, Flag, NameAttribute};
 use futures::TryStreamExt;
 use tokio::net::TcpStream;
@@ -14,7 +15,7 @@ use tokio_rustls::rustls::pki_types::ServerName;
 
 use crate::config::Account;
 use crate::envelope;
-use crate::mail_server::{FlagOp, MailServer, Refused};
+use crate::mail_server::{CopyUid, FlagOp, FlagUpdate, MailServer, Refused};
 use crate::oauth::xoauth2_string;
 
 pub type Session = async_imap::Session<TlsStream<TcpStream>>;
@@ -290,18 +291,7 @@ pub async fn fetch_summaries(s: &mut Session, uids: &[u32]) -> Result<Vec<Summar
                 outcome,
             } if *done == tag => {
                 if *status != Status::Ok {
-                    let text = format!(
-                        "UID FETCH failed: {}",
-                        outcome
-                            .information
-                            .as_deref()
-                            .unwrap_or("no reason given")
-                    );
-                    return Err(match status {
-                        Status::No => Refused::no(text).into(),
-                        Status::Bad => Refused::bad(text).into(),
-                        _ => anyhow!(text),
-                    });
+                    return Err(refused_error("UID FETCH", status, outcome));
                 }
                 break;
             }
@@ -310,6 +300,184 @@ pub async fn fetch_summaries(s: &mut Session, uids: &[u32]) -> Result<Vec<Summar
         }
     }
     out.sort_by_key(|s| std::cmp::Reverse(s.uid));
+    Ok(out)
+}
+
+/// The error for a tagged answer other than `OK` to `command`: a [`Refused`] for `NO` / `BAD`,
+/// carrying the response code (known codes from the parser, others from a leading `[CODE]` in
+/// the text).
+fn refused_error(command: &str, status: &Status, outcome: &Outcome<'_>) -> anyhow::Error {
+    let info = outcome
+        .information
+        .as_deref()
+        .unwrap_or("no reason given");
+    let code = outcome
+        .code
+        .as_ref()
+        .map(code_name);
+    let text = match &code {
+        Some(c) if !info.starts_with('[') => format!("{command} failed: [{c}] {info}"),
+        _ => format!("{command} failed: {info}"),
+    };
+    let mut r = match status {
+        Status::No => Refused::no(text),
+        Status::Bad => Refused::bad(text),
+        _ => return anyhow!(text),
+    };
+    if code.is_some() {
+        r.code = code;
+    }
+    r.into()
+}
+
+/// A response code's name as servers write it.
+fn code_name(code: &ResponseCode<'_>) -> String {
+    match code {
+        ResponseCode::TryCreate => "TRYCREATE".into(),
+        ResponseCode::ReadOnly => "READ-ONLY".into(),
+        ResponseCode::ReadWrite => "READ-WRITE".into(),
+        ResponseCode::Alert => "ALERT".into(),
+        ResponseCode::Parse => "PARSE".into(),
+        ResponseCode::UidNotSticky => "UIDNOTSTICKY".into(),
+        ResponseCode::BadCharset(_) => "BADCHARSET".into(),
+        other => format!("{other:?}")
+            .split(['(', ' '])
+            .next()
+            .unwrap_or_default()
+            .to_ascii_uppercase(),
+    }
+}
+
+/// The UIDs of a UIDPLUS uid-set, in the order given.
+fn expand(set: &[UidSetMember]) -> Vec<u32> {
+    set.iter()
+        .flat_map(|m| match m {
+            UidSetMember::Uid(u) => *u..=*u,
+            UidSetMember::UidRange(r) => r.clone(),
+        })
+        .collect()
+}
+
+/// A `COPYUID` response code as source → destination UID pairs.
+fn copy_uid(code: Option<&ResponseCode<'_>>) -> Option<CopyUid> {
+    let Some(ResponseCode::CopyUid(v, src, dst)) = code else {
+        return None;
+    };
+    let (src, dst) = (expand(src), expand(dst));
+    (src.len() == dst.len()).then(|| CopyUid {
+        uid_validity: *v,
+        uids: src
+            .into_iter()
+            .zip(dst)
+            .collect(),
+    })
+}
+
+/// `UID COPY` or `UID MOVE` (`verb`) of `uids` to `to`, returning the `COPYUID` the server
+/// reported, if any: in the tagged `OK` (COPY) or an untagged `OK` before the expunges (MOVE,
+/// RFC 6851). Read raw because async-imap drops response codes.
+pub async fn copy_or_move(
+    s: &mut Session,
+    verb: &str,
+    uids: &[u32],
+    to: &str,
+) -> Result<Option<CopyUid>> {
+    if uids.is_empty() {
+        return Err(Refused::bad("empty UID set").into());
+    }
+    let mailbox = quote(to).map_err(|e| anyhow::Error::new(Refused::bad(format!("{e:#}"))))?;
+    let command = format!("UID {verb}");
+    let tag = s
+        .run_command(format!("{command} {} {mailbox}", uid_set(uids)))
+        .await?;
+    let mut copied = None;
+    loop {
+        let resp = s
+            .read_response()
+            .await?
+            .ok_or_else(|| anyhow!("the server closed the connection during {command}"))?;
+        match resp.parsed() {
+            Response::Data {
+                status: Status::Ok,
+                outcome,
+            } => {
+                if let Some(c) = copy_uid(
+                    outcome
+                        .code
+                        .as_ref(),
+                ) {
+                    copied = Some(c);
+                }
+            }
+            Response::Done {
+                tag: done,
+                status,
+                outcome,
+            } if *done == tag => {
+                if *status != Status::Ok {
+                    return Err(refused_error(&command, status, outcome));
+                }
+                if let Some(c) = copy_uid(
+                    outcome
+                        .code
+                        .as_ref(),
+                ) {
+                    copied = Some(c);
+                }
+                break;
+            }
+            _ => {}
+        }
+    }
+    Ok(copied)
+}
+
+/// Longest UID set [`MailServer::fetch_flags_of`] sends as is; past it, the covering range.
+pub const MAX_UID_SET_LEN: usize = 2000;
+
+/// `UID FETCH {set} {query}` for flags, ascending by UID. With `only`, keeps just those UIDs.
+/// A FETCH without a UID (an unsolicited update of another message) is skipped; one async-imap
+/// cannot parse fails the whole call.
+pub async fn fetch_flags(
+    s: &mut Session,
+    set: &str,
+    query: &str,
+    only: Option<&[u32]>,
+) -> Result<Vec<FlagUpdate>> {
+    let wanted: Option<HashSet<u32>> = only.map(|u| {
+        u.iter()
+            .copied()
+            .collect()
+    });
+    let mut stream = s
+        .uid_fetch(set, query)
+        .await?;
+    let mut out = Vec::new();
+    while let Some(f) = stream
+        .try_next()
+        .await?
+    {
+        let Some(uid) = f.uid else {
+            continue;
+        };
+        if wanted
+            .as_ref()
+            .is_some_and(|w| !w.contains(&uid))
+        {
+            continue;
+        }
+        out.push(FlagUpdate {
+            uid,
+            flags: f
+                .flags()
+                .map(|fl| flag_name(&fl))
+                .collect(),
+            modseq: f.modseq,
+        });
+    }
+    drop(stream);
+    out.sort_by_key(|f| f.uid);
+    out.dedup_by_key(|f| f.uid);
     Ok(out)
 }
 

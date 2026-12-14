@@ -1012,7 +1012,10 @@ fn append(seq: u64, account: &str) -> Command {
                 uid: None,
                 message_id: "id@example.com".into(),
                 before: 1,
+                internal_date: 0,
+                size: 0,
             }],
+            copied: None,
         }),
         ..cmd(seq, account)
     }

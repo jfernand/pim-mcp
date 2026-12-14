@@ -6,7 +6,7 @@ use super::*;
 use crate::cache::MemCache;
 use crate::cache::queue::{MemQueue, QueueStore};
 use crate::fake::{Failure, FakeServer, FakeSession, Op as F, rfc822};
-use crate::mail_server::{Refusal, Refused};
+use crate::mail_server::{Refusal, Refused, refusal};
 
 const A: &str = "acct";
 const NOW: i64 = 1_000;
@@ -269,13 +269,13 @@ fn backoff_doubles_from_one_second_to_five_minutes() {
 }
 
 #[tokio::test]
-async fn transient_failures_back_off_exponentially() {
+async fn transient_failures_back_off_exponentially_then_give_up() {
     let t = setup();
     let seq = t.enqueue(t.set_flags(&[1], &["\\Flagged"], &[]));
     t.server
         .fail_always(F::Store, Failure::Disconnect);
     let mut now = NOW;
-    for attempt in 1..=11u32 {
+    for attempt in 1..MAX_ATTEMPTS {
         let o = t
             .exec_new(seq, now)
             .await;
@@ -302,12 +302,68 @@ async fn transient_failures_back_off_exponentially() {
         );
         now = not_before;
     }
+    // The last attempt gives up, with the last error, and resyncs.
+    let o = t
+        .exec_new(seq, now)
+        .await;
+    let Outcome::Failed { error } = o else {
+        panic!("{o:?}");
+    };
+    assert!(
+        error.starts_with(&format!("gave up after {MAX_ATTEMPTS} attempts: ")),
+        "{error}"
+    );
+    assert!(error.contains("connection lost"), "{error}");
+    assert_eq!(
+        t.rec
+            .resyncs(),
+        vec![format!("resync {A} INBOX")]
+    );
+}
+
+#[tokio::test]
+async fn a_transient_failure_recovers_before_the_cap() {
+    let t = setup();
+    let seq = t.enqueue(t.set_flags(&[1], &["\\Flagged"], &[]));
     t.server
-        .clear_faults();
+        .inject(
+            crate::fake::Fault::new(Failure::Disconnect)
+                .on(F::Store)
+                .times(3),
+        );
+    let mut now = NOW;
+    for _ in 0..3 {
+        let Outcome::Retry { not_before, .. } = t
+            .exec_new(seq, now)
+            .await
+        else {
+            panic!()
+        };
+        now = not_before;
+    }
     assert_eq!(
         t.exec_new(seq, now)
             .await,
         Outcome::Confirmed
+    );
+}
+
+#[tokio::test]
+async fn a_command_older_than_a_day_gives_up_on_its_next_failure() {
+    let t = setup();
+    let seq = t.enqueue(t.set_flags(&[1], &["\\Flagged"], &[]));
+    let created = t
+        .command(seq)
+        .unwrap()
+        .created;
+    t.server
+        .fail_always(F::Store, Failure::Disconnect);
+    let o = t
+        .exec_new(seq, created + MAX_AGE_SECS)
+        .await;
+    assert!(
+        matches!(&o, Outcome::Failed { error } if error.starts_with("gave up after 1 attempts")),
+        "{o:?}"
     );
 }
 
@@ -417,18 +473,35 @@ async fn copy_is_confirmed() {
 }
 
 #[tokio::test]
-async fn copy_into_a_mailbox_that_already_holds_the_message_still_copies() {
+async fn copy_into_a_mailbox_that_already_holds_the_message_is_confirmed_on_ok() {
     let t = setup();
-    // Archive already holds a copy of m1: that must not pass for this command's copy.
+    // Archive already holds a copy of m1. A server may add no second one (Gmail does not):
+    // after an OK, presence is enough.
     t.server
         .add_message("Archive", rfc822("a@example.com", "m1", "hello"));
     let seq = t.enqueue(t.copy(&[1], "Archive"));
     t.server
         .fail_next(F::Copy, Failure::Ignore);
+    assert_eq!(
+        t.exec_new(seq, NOW)
+            .await,
+        Outcome::Confirmed
+    );
+}
+
+#[tokio::test]
+async fn after_an_unknown_outcome_an_existing_copy_does_not_count() {
+    let t = setup();
+    t.server
+        .add_message("Archive", rfc822("a@example.com", "m1", "hello"));
+    let seq = t.enqueue(t.copy(&[1], "Archive"));
+    // Lost before it took effect: the copy already in Archive must not pass for it.
+    t.server
+        .fail_next(F::Copy, Failure::Disconnect);
     assert!(is_retry(
         &t.exec_new(seq, NOW)
             .await,
-        RetryKind::Unverified
+        RetryKind::Transient
     ));
     assert_eq!(
         t.exec_new(seq, NOW + 1)
@@ -436,6 +509,11 @@ async fn copy_into_a_mailbox_that_already_holds_the_message_still_copies() {
         Outcome::Confirmed
     );
     assert_eq!(t.count_subject("Archive", "m1"), 2);
+    assert_eq!(
+        t.server
+            .count(F::Copy),
+        2
+    );
 }
 
 #[tokio::test]
@@ -1311,4 +1389,624 @@ async fn the_worker_backs_off_when_it_cannot_connect() {
         .unwrap();
     assert_eq!(c.attempts, 0);
     assert_eq!(c.state, State::Pending);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Gmail: mailboxes are labels
+// ---------------------------------------------------------------------------------------------
+
+const ALL_MAIL: &str = "[Gmail]/All Mail";
+
+/// A Gmail-like setup: INBOX m1..m3, each also in All Mail; m1 also labelled Work.
+fn gmail_setup(caps: &[&str]) -> Setup {
+    let t = setup();
+    t.server
+        .set_capabilities(caps)
+        .set_gmail()
+        .add_mailbox(ALL_MAIL, Some(crate::imap::SpecialUse::All))
+        .add_mailbox("Work", None);
+    for i in 1..=3 {
+        t.server
+            .add_message(ALL_MAIL, rfc822("a@example.com", &format!("m{i}"), "hello"));
+    }
+    t.server
+        .add_message("Work", rfc822("a@example.com", "m1", "hello"));
+    t
+}
+
+#[tokio::test]
+async fn gmail_archive_to_all_mail_is_confirmed() {
+    for caps in [&["MOVE", "UIDPLUS"][..], &["MOVE"], &["UIDPLUS"], &[]] {
+        let t = gmail_setup(caps);
+        let seq = t.enqueue(t.mv(&[1, 2], ALL_MAIL));
+        assert_eq!(
+            t.exec_new(seq, NOW)
+                .await,
+            Outcome::Confirmed,
+            "{caps:?}"
+        );
+        assert_eq!(
+            t.server
+                .uids("INBOX"),
+            vec![3],
+            "{caps:?}"
+        );
+        // No second copy: All Mail already had them.
+        assert_eq!(t.count_subject(ALL_MAIL, "m1"), 1, "{caps:?}");
+        assert_eq!(t.count_subject(ALL_MAIL, "m2"), 1, "{caps:?}");
+    }
+}
+
+#[tokio::test]
+async fn gmail_archive_after_a_lost_answer_is_confirmed_without_resending() {
+    let t = gmail_setup(&["MOVE"]);
+    let seq = t.enqueue(t.mv(&[1], ALL_MAIL));
+    t.server
+        .fail_next(F::Move, Failure::DisconnectAfterApply);
+    assert!(is_retry(
+        &t.exec_new(seq, NOW)
+            .await,
+        RetryKind::Transient
+    ));
+    assert_eq!(
+        t.exec_new(seq, NOW + 1)
+            .await,
+        Outcome::Confirmed
+    );
+    assert_eq!(
+        t.server
+            .count(F::Move),
+        1
+    );
+}
+
+#[tokio::test]
+async fn gmail_copy_to_a_label_the_message_has_is_confirmed() {
+    for caps in [&["MOVE", "UIDPLUS"][..], &["MOVE"]] {
+        let t = gmail_setup(caps);
+        let seq = t.enqueue(t.copy(&[1, 2], "Work"));
+        assert_eq!(
+            t.exec_new(seq, NOW)
+                .await,
+            Outcome::Confirmed,
+            "{caps:?}"
+        );
+        assert_eq!(t.count_subject("Work", "m1"), 1);
+        assert_eq!(t.count_subject("Work", "m2"), 1);
+    }
+}
+
+#[tokio::test]
+async fn gmail_copy_that_is_ignored_is_still_not_done() {
+    let t = gmail_setup(&["MOVE"]);
+    let seq = t.enqueue(t.copy(&[2], "Work"));
+    t.server
+        .fail_next(F::Copy, Failure::Ignore);
+    assert!(is_retry(
+        &t.exec_new(seq, NOW)
+            .await,
+        RetryKind::Unverified
+    ));
+    assert_eq!(
+        t.exec_new(seq, NOW + 1)
+            .await,
+        Outcome::Confirmed
+    );
+    assert_eq!(t.count_subject("Work", "m2"), 1);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Refusals by response code
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn response_codes_are_read_from_either_wording() {
+    use crate::mail_server::response_code;
+    assert_eq!(
+        response_code("[UNAVAILABLE] backend down").as_deref(),
+        Some("UNAVAILABLE")
+    );
+    assert_eq!(
+        response_code("UID COPY failed: [TRYCREATE] no such mailbox").as_deref(),
+        Some("TRYCREATE")
+    );
+    // async-imap's wording of a NO.
+    assert_eq!(
+        response_code(r#"code: Some(TryCreate), info: Some("Mailbox doesn't exist")"#).as_deref(),
+        Some("TRYCREATE")
+    );
+    assert_eq!(
+        response_code(r#"code: None, info: Some("[OVERQUOTA] full")"#).as_deref(),
+        Some("OVERQUOTA")
+    );
+    assert_eq!(response_code("mailbox is busy"), None);
+    let e: anyhow::Error =
+        async_imap::error::Error::No(r#"code: None, info: Some("[THROTTLED] slow down")"#.into())
+            .into();
+    assert_eq!(
+        crate::mail_server::refused(&e),
+        Some((Refusal::No, Some("THROTTLED".into())))
+    );
+}
+
+#[test]
+fn no_answers_are_sorted_by_code() {
+    for c in ["UNAVAILABLE", "THROTTLED", "SERVERBUG", "LIMIT", "INUSE"] {
+        assert_eq!(no_kind(Some(c), ""), NoKind::Transient, "{c}");
+    }
+    for c in [
+        "NONEXISTENT",
+        "TRYCREATE",
+        "NOPERM",
+        "CANNOT",
+        "ALREADYEXISTS",
+        "OVERQUOTA",
+    ] {
+        assert_eq!(no_kind(Some(c), ""), NoKind::Permanent, "{c}");
+    }
+    assert_eq!(
+        no_kind(None, "Temporary failure, try again"),
+        NoKind::Transient
+    );
+    assert_eq!(no_kind(Some("ALERT"), "try later"), NoKind::Transient);
+    assert_eq!(no_kind(None, "cannot do that"), NoKind::Unknown);
+}
+
+#[tokio::test]
+async fn a_transient_refusal_is_retried_on_the_same_terms_as_a_timeout() {
+    for (op, text) in [
+        (F::Store, "[THROTTLED] slow down"),
+        (F::Select, "[UNAVAILABLE] backend down"),
+        (F::Store, "Temporary failure, please try again"),
+    ] {
+        let t = setup();
+        let seq = t.enqueue(t.set_flags(&[1], &["\\Flagged"], &[]));
+        t.server
+            .fail_next(op, Failure::No(text.into()));
+        let o = t
+            .exec_new(seq, NOW)
+            .await;
+        assert!(is_retry(&o, RetryKind::Refused), "{text}: {o:?}");
+        assert!(
+            t.rec
+                .resyncs()
+                .is_empty()
+        );
+        assert_eq!(
+            t.exec_new(seq, NOW + 1)
+                .await,
+            Outcome::Confirmed,
+            "{text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_plain_no_is_retried_a_few_times_then_fails() {
+    let t = setup();
+    let seq = t.enqueue(t.set_flags(&[1], &["\\Flagged"], &[]));
+    t.server
+        .fail_always(F::Store, Failure::No("cannot do that".into()));
+    let mut now = NOW;
+    for _ in 1..PLAIN_NO_ATTEMPTS {
+        let o = t
+            .exec_new(seq, now)
+            .await;
+        let Outcome::Retry {
+            kind: RetryKind::Refused,
+            not_before,
+            ..
+        } = o
+        else {
+            panic!("{o:?}");
+        };
+        now = not_before;
+    }
+    let o = t
+        .exec_new(seq, now)
+        .await;
+    assert!(
+        matches!(&o, Outcome::Failed { error } if error.contains("cannot do that")),
+        "{o:?}"
+    );
+    assert_eq!(
+        t.rec
+            .resyncs(),
+        vec![format!("resync {A} INBOX")]
+    );
+}
+
+#[tokio::test]
+async fn permanent_response_codes_fail_at_once() {
+    for code in [
+        "NONEXISTENT",
+        "TRYCREATE",
+        "NOPERM",
+        "CANNOT",
+        "ALREADYEXISTS",
+        "OVERQUOTA",
+    ] {
+        let t = setup();
+        let seq = t.enqueue(t.copy(&[1], "Archive"));
+        t.server
+            .fail_next(F::Copy, Failure::No(format!("[{code}] refused")));
+        let o = t
+            .exec_new(seq, NOW)
+            .await;
+        let Outcome::Failed { error } = o else {
+            panic!("{code}: {o:?}");
+        };
+        assert!(error.contains(code), "{error}");
+        if code == "OVERQUOTA" {
+            assert!(error.contains("over quota"), "{error}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Ordering: a stuck command does not freeze its account
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn independence_of_commands() {
+    let t = setup();
+    let append = t.append();
+    let flags1 = t.set_flags(&[1], &["\\Flagged"], &[]);
+    let flags2 = t.set_flags(&[2], &["\\Flagged"], &[]);
+    let flags12 = t.set_flags(&[1, 2], &["\\Seen"], &[]);
+    let mv1 = t.mv(&[1], "Archive");
+    let mv3 = t.mv(&[3], "Archive");
+    let copy_to_sent = t.copy(&[3], "Sent");
+    assert!(independent(&flags1, &append));
+    assert!(independent(&flags1, &flags2));
+    assert!(!independent(&flags1, &flags12), "same UID");
+    assert!(!independent(&flags1, &mv1), "same message");
+    assert!(!independent(&flags2, &mv3), "a move changes the mailbox");
+    assert!(!independent(&append, &copy_to_sent), "same destination");
+    assert!(independent(&mv1, &append));
+}
+
+#[test]
+fn next_command_lets_independent_commands_pass_a_backed_off_one() {
+    let t = setup();
+    let head = t.enqueue(t.set_flags(&[1], &["\\Flagged"], &[]));
+    let dependent = t.enqueue(t.mv(&[1], "Archive"));
+    let behind_dependent = t.enqueue(t.copy(&[2], "Archive"));
+    let free = t.enqueue(t.append());
+    let list = |q: &Queue| {
+        q.list(Some(A))
+            .unwrap()
+    };
+    assert_eq!(next_command(&list(&t.queue), NOW), Next::Run(head));
+    // The head backs off.
+    let v = t
+        .store
+        .get(head)
+        .unwrap()
+        .unwrap()
+        .version;
+    assert!(
+        t.queue
+            .update(head, v, |c| c.not_before = NOW + 60)
+            .unwrap()
+    );
+    assert_eq!(next_command(&list(&t.queue), NOW), Next::Run(free));
+    let _ = (dependent, behind_dependent);
+    t.queue
+        .remove(free)
+        .unwrap();
+    assert_eq!(next_command(&list(&t.queue), NOW), Next::Wait(NOW + 60));
+    assert_eq!(next_command(&list(&t.queue), NOW + 60), Next::Run(head));
+    t.queue
+        .remove(head)
+        .unwrap();
+    assert_eq!(next_command(&list(&t.queue), NOW), Next::Run(dependent));
+    for s in [dependent, behind_dependent] {
+        t.queue
+            .remove(s)
+            .unwrap();
+    }
+    assert_eq!(next_command(&list(&t.queue), NOW), Next::Idle);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_worker_runs_independent_commands_past_a_stuck_one() {
+    let t = setup();
+    let stuck = t.enqueue(t.set_flags(&[1], &["\\Flagged"], &[]));
+    let dependent = t.enqueue(t.mv(&[1], "Archive"));
+    let free = t.enqueue(t.append());
+    t.server
+        .fail_always(F::Store, Failure::Disconnect);
+    let w = t.worker();
+    let task = w.spawn();
+    assert_eq!(
+        w.handle()
+            .wait(free, Duration::from_secs(10))
+            .await
+            .unwrap(),
+        CommandStatus::Done
+    );
+    assert_eq!(
+        w.handle()
+            .status(stuck)
+            .unwrap(),
+        CommandStatus::Queued
+    );
+    assert_eq!(
+        w.handle()
+            .status(dependent)
+            .unwrap(),
+        CommandStatus::Queued
+    );
+    assert_eq!(
+        t.server
+            .uids("INBOX"),
+        vec![1, 2, 3],
+        "the move waits for the flag change"
+    );
+    // The stuck one gives up eventually; then the move runs.
+    let s = w
+        .handle()
+        .wait(stuck, Duration::from_secs(3600))
+        .await
+        .unwrap();
+    assert!(
+        matches!(&s, CommandStatus::Failed { error } if error.starts_with("gave up")),
+        "{s:?}"
+    );
+    assert_eq!(
+        w.handle()
+            .wait(dependent, Duration::from_secs(60))
+            .await
+            .unwrap(),
+        CommandStatus::Done
+    );
+    task.abort();
+}
+
+#[tokio::test]
+async fn a_flag_the_mailbox_cannot_store_fails_at_once() {
+    let t = setup();
+    t.server
+        .set_permanent_flags(Some(&["\\Seen", "\\Flagged", "\\Deleted"]));
+    let seq = t.enqueue(t.set_flags(&[1], &["\\Flagged", "$Work"], &[]));
+    let o = t
+        .exec_new(seq, NOW)
+        .await;
+    assert!(
+        matches!(&o, Outcome::Failed { error } if error.contains("$Work") && error.contains("PERMANENTFLAGS")),
+        "{o:?}"
+    );
+    assert_eq!(
+        t.server
+            .count(F::Store),
+        0
+    );
+    // With \* any keyword can be created.
+    t.server
+        .set_permanent_flags(Some(&["\\Seen", "\\Flagged", "\\*"]));
+    let seq = t.enqueue(t.set_flags(&[1], &["$Work"], &[]));
+    assert_eq!(
+        t.exec_new(seq, NOW)
+            .await,
+        Outcome::Confirmed
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Flags read-back
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn set_flags_is_not_confirmed_by_a_read_back_that_returned_nothing() {
+    let t = setup();
+    let seq = t.enqueue(t.set_flags(&[1, 2], &["\\Flagged"], &[]));
+    // The STORE is dropped and the FETCH answers OK without data: nothing was read back.
+    t.server
+        .fail_next(F::Store, Failure::Ignore)
+        .fail_next(F::FetchFlags, Failure::Empty);
+    let o = t
+        .exec_new(seq, NOW)
+        .await;
+    assert!(is_retry(&o, RetryKind::Unverified), "{o:?}");
+    assert_eq!(
+        t.exec_new(seq, NOW + 1)
+            .await,
+        Outcome::Confirmed
+    );
+    assert!(
+        t.server
+            .message("INBOX", 1)
+            .unwrap()
+            .has_flag("\\Flagged")
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fallback move: never expunge a source whose copy is not proven
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn fallback_move_does_not_take_an_unrelated_arrival_for_its_copy() {
+    let t = setup();
+    t.server
+        .set_capabilities(&["UIDPLUS"]);
+    let seq = t.enqueue(t.mv(&[1], "Archive"));
+    // The COPY is lost before it takes effect…
+    t.server
+        .fail_next(F::Copy, Failure::Disconnect);
+    assert!(is_retry(
+        &t.exec_new(seq, NOW)
+            .await,
+        RetryKind::Transient
+    ));
+    // …and meanwhile a message with the same Message-ID (another delivery) lands in Archive.
+    t.server
+        .add_message_with(
+            "Archive",
+            rfc822("a@example.com", "m1", "hello"),
+            &[],
+            chrono::DateTime::parse_from_rfc3339("2020-01-01T00:00:00+00:00").unwrap(),
+        );
+    assert_eq!(
+        t.exec_new(seq, NOW + 1)
+            .await,
+        Outcome::Confirmed
+    );
+    // Copied for real, not expunged on the strength of the other message.
+    assert_eq!(t.count_subject("Archive", "m1"), 2);
+    assert_eq!(
+        t.server
+            .uids("INBOX"),
+        vec![2, 3]
+    );
+    assert_eq!(
+        t.server
+            .count(F::Copy),
+        2
+    );
+}
+
+#[tokio::test]
+async fn fallback_move_records_copyuid_before_expunging_and_trusts_it_on_retry() {
+    let t = setup();
+    t.server
+        .set_capabilities(&["UIDPLUS"]);
+    let seq = t.enqueue(t.mv(&[1, 2], "Archive"));
+    // The COPY is answered (with COPYUID); the connection drops at the \Deleted STORE.
+    t.server
+        .fail_next(F::Store, Failure::Disconnect);
+    assert!(is_retry(
+        &t.exec_new(seq, NOW)
+            .await,
+        RetryKind::Transient
+    ));
+    let copied = t
+        .command(seq)
+        .unwrap()
+        .prepared
+        .unwrap()
+        .copied
+        .expect("COPYUID recorded");
+    assert_eq!(copied.uid_validity, t.uidv("Archive"));
+    assert_eq!(
+        copied
+            .uids
+            .len(),
+        2
+    );
+    t.server
+        .clear_calls();
+    assert_eq!(
+        t.exec_new(seq, NOW + 1)
+            .await,
+        Outcome::Confirmed
+    );
+    assert_eq!(
+        t.server
+            .count(F::Copy),
+        0,
+        "not copied again"
+    );
+    assert_eq!(
+        t.server
+            .count(F::FetchSummaries),
+        0,
+        "COPYUID was enough"
+    );
+    assert_eq!(
+        t.server
+            .uids("INBOX"),
+        vec![3]
+    );
+    assert_eq!(
+        t.server
+            .uids("Archive")
+            .len(),
+        2
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sessions that timed out are never reused
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test(start_paused = true)]
+async fn a_session_that_timed_out_is_dropped_even_when_the_command_was_discarded() {
+    let t = setup();
+    let first = t.enqueue(t.set_flags(&[1], &["\\Flagged"], &[]));
+    let second = t.enqueue(t.expunge(&[3]));
+    t.server
+        .fail_next(F::Store, Failure::Hang);
+    let w = t.worker();
+    let mut events = w
+        .handle()
+        .subscribe();
+    let task = w.spawn();
+    // While the STORE hangs, the command is discarded: its outcome will be `Skipped`.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    t.queue
+        .remove(first)
+        .unwrap();
+    assert_eq!(
+        w.handle()
+            .wait(second, Duration::from_secs(120))
+            .await
+            .unwrap(),
+        CommandStatus::Done
+    );
+    task.abort();
+    // The expunge ran on a fresh session, so it went through at the first attempt.
+    let mut seen = vec![];
+    while let Ok(e) = events.try_recv() {
+        seen.push((e.seq, e.outcome));
+    }
+    assert_eq!(seen, vec![(second, Outcome::Confirmed)]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Message-IDs a quoted SEARCH string cannot carry
+// ---------------------------------------------------------------------------------------------
+
+fn utf8_message(subject: &str) -> Vec<u8> {
+    format!(
+        "From: a@example.com\r\nTo: me@example.com\r\nSubject: {subject}\r\n\
+         Message-ID: <caf\u{e9}-{subject}@example.com>\r\n\r\nhi\r\n"
+    )
+    .into_bytes()
+}
+
+#[tokio::test]
+async fn non_ascii_message_ids_are_not_searched_for() {
+    let id = message_id_of(&utf8_message("u0")).unwrap();
+    assert!(!searchable(&id), "{id}");
+    let t = setup();
+    let uid = t
+        .server
+        .add_message("INBOX", utf8_message("u1"));
+    let seq = t.enqueue(t.copy(&[uid], "Archive"));
+    assert_eq!(
+        t.exec_new(seq, NOW)
+            .await,
+        Outcome::Confirmed
+    );
+    assert_eq!(t.count_subject("Archive", "u1"), 1);
+    let seq = t.enqueue(t.mv(&[uid], "Archive"));
+    assert_eq!(
+        t.exec_new(seq, NOW)
+            .await,
+        Outcome::Confirmed
+    );
+    assert_eq!(t.count_subject("Archive", "u1"), 2);
+    let seq = t.enqueue(Op::Append {
+        mailbox: "Sent".into(),
+        flags: vec![],
+        raw: utf8_message("u2"),
+    });
+    assert_eq!(
+        t.exec_new(seq, NOW)
+            .await,
+        Outcome::Confirmed
+    );
+    assert_eq!(t.count_subject("Sent", "u2"), 1);
 }

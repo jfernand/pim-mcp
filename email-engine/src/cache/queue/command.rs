@@ -33,6 +33,18 @@ pub struct Prepared {
     /// identified by Message-ID. Empty for the other ops, and for messages without one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub targets: Vec<Target>,
+    /// What the server's `COPYUID` (UIDPLUS) reported for a `Copy` or `Move` that reached it:
+    /// proof of which source messages were copied, and where. Recorded as soon as the answer
+    /// arrives — for a `Move` without the MOVE capability, before the source is expunged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copied: Option<CopiedUids>,
+}
+
+/// A `COPYUID`: the destination's UIDVALIDITY, and source → destination UID pairs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CopiedUids {
+    pub uid_validity: u32,
+    pub uids: Vec<(u32, u32)>,
 }
 
 /// One message expected in a destination mailbox.
@@ -45,6 +57,13 @@ pub struct Target {
     /// How many messages with this Message-ID the destination held before the command was
     /// first sent; the command took effect once there are more.
     pub before: u32,
+    /// The source message's INTERNALDATE (UTC seconds) and RFC822.SIZE, which a copy keeps:
+    /// they tell this message's copy from an unrelated one with the same Message-ID. 0 when
+    /// unknown (`Append`, older records).
+    #[serde(default)]
+    pub internal_date: i64,
+    #[serde(default)]
+    pub size: u32,
 }
 
 /// Where a command is in its life. A confirmed command is deleted, so there is no `Done`.

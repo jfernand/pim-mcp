@@ -27,7 +27,7 @@ use crate::config::Account;
 use crate::envelope;
 use crate::imap::{Credential, MailboxInfo, SpecialUse, Summary};
 use crate::mail_server::{
-    Connector, FlagOp, FlagUpdate, MailServer, MailboxStatus, Refused, SelectedMailbox,
+    Connector, CopyUid, FlagOp, FlagUpdate, MailServer, MailboxStatus, Refused, SelectedMailbox,
 };
 
 mod search;
@@ -78,6 +78,9 @@ pub enum Failure {
     HangAfterApply,
     /// The server answers `OK` but silently does nothing.
     Ignore,
+    /// The server answers `OK` with no data: nothing changes, and a query (SEARCH, FETCH)
+    /// returns nothing, as if its untagged responses were lost.
+    Empty,
 }
 
 /// A failure to inject: which calls it hits and how often. By default it hits the next call
@@ -215,6 +218,10 @@ struct State {
     /// Upper-case.
     capabilities: BTreeSet<String>,
     next_uid_validity: u32,
+    /// Gmail-like: a message whose Message-ID the destination already holds is not copied.
+    gmail: bool,
+    /// `PERMANENTFLAGS`; `None` = not reported, everything is stored.
+    permanent_flags: Option<Vec<String>>,
 }
 
 impl State {
@@ -312,6 +319,8 @@ impl FakeServer {
                 .map(str::to_owned)
                 .collect(),
             next_uid_validity: 1000,
+            gmail: false,
+            permanent_flags: None,
         };
         let v = state.new_uid_validity();
         state
@@ -391,6 +400,31 @@ impl FakeServer {
                 )
                 .map(str::to_ascii_uppercase)
                 .collect();
+        });
+        self
+    }
+
+    /// Behave like Gmail: advertise X-GM-EXT-1, and treat mailboxes as labels — a COPY or MOVE
+    /// of a message into a mailbox that already holds its Message-ID adds nothing (COPYUID
+    /// names the existing message).
+    pub fn set_gmail(&self) -> &Self {
+        self.with_state(|st| {
+            st.gmail = true;
+            st.capabilities
+                .insert("X-GM-EXT-1".into());
+        });
+        self
+    }
+
+    /// Report `PERMANENTFLAGS` (`\*` allows any new keyword) on SELECT and silently drop
+    /// flags outside them on STORE and APPEND; `None` (the default) stores everything.
+    pub fn set_permanent_flags(&self, flags: Option<&[&str]>) -> &Self {
+        self.with_state(|st| {
+            st.permanent_flags = flags.map(|f| {
+                f.iter()
+                    .map(|s| (*s).to_owned())
+                    .collect()
+            });
         });
         self
     }
@@ -600,7 +634,7 @@ impl Connector for FakeConnector {
             .server
             .begin(Op::Connect)
         {
-            None | Some(Failure::Ignore) => Ok(self
+            None | Some(Failure::Ignore | Failure::Empty) => Ok(self
                 .server
                 .session()),
             Some(Failure::No(msg)) => bail!("IMAP login failed: {}", no(msg)),
@@ -638,7 +672,7 @@ impl FakeSession {
     }
 
     /// Run one command: record it, apply any fault due, and otherwise apply `f` to the server.
-    async fn run<T>(
+    async fn run<T: Default>(
         &mut self,
         op: Op,
         f: impl FnOnce(&mut State, &mut Option<String>) -> Result<T> + Send,
@@ -671,6 +705,7 @@ impl FakeSession {
                     .clone();
                 f(&mut state, &mut selected)
             }
+            Some(Failure::Empty) => Ok(T::default()),
             Some(Failure::DisconnectAfterApply) => {
                 let _ = self.apply(f);
                 self.broken = true;
@@ -843,12 +878,28 @@ fn store(mb: &mut FakeMailbox, uids: &[u32], change: impl Fn(&mut FakeMessage) -
     }
 }
 
-/// Copy `uids` from the selected mailbox to `to`, in UID order. Returns the copied UIDs.
-fn copy(state: &mut State, selected: &Option<String>, uids: &[u32], to: &str) -> Result<Vec<u32>> {
+/// The Message-ID header of `raw`, as written.
+fn message_id(raw: &[u8]) -> Option<String> {
+    mail_parser::MessageParser::default()
+        .parse(raw)?
+        .message_id()
+        .map(str::to_owned)
+}
+
+/// What a COPY did: the source UIDs it copied (in UID order) and, for each, the destination
+/// UID that holds it (on a Gmail-like server, possibly a message that was already there).
+struct Copied {
+    dest_uid_validity: u32,
+    pairs: Vec<(u32, u32)>,
+}
+
+/// Copy `uids` from the selected mailbox to `to`, in UID order.
+fn copy(state: &mut State, selected: &Option<String>, uids: &[u32], to: &str) -> Result<Copied> {
     require_uids(uids)?;
     let dest = state
         .find(to)
         .ok_or_else(|| no(format!("[TRYCREATE] Mailbox doesn't exist: {to}")))?;
+    let gmail = state.gmail;
     let src = state.selected(selected)?;
     let wanted: BTreeSet<u32> = uids
         .iter()
@@ -861,21 +912,75 @@ fn copy(state: &mut State, selected: &Option<String>, uids: &[u32], to: &str) ->
         .cloned()
         .collect();
     let dest = &mut state.mailboxes[dest];
+    let mut pairs = vec![];
     for m in &copies {
-        dest.insert(
-            m.raw
-                .clone(),
-            m.flags
-                .clone(),
-            m.labels
-                .clone(),
-            m.internal_date,
-        );
+        let existing = gmail
+            .then(|| message_id(&m.raw))
+            .flatten()
+            .and_then(|id| {
+                dest.messages
+                    .values()
+                    .find(|d| message_id(&d.raw).as_deref() == Some(id.as_str()))
+                    .map(|d| d.uid)
+            });
+        let uid = match existing {
+            Some(u) => u,
+            None => dest.insert(
+                m.raw
+                    .clone(),
+                m.flags
+                    .clone(),
+                m.labels
+                    .clone(),
+                m.internal_date,
+            ),
+        };
+        pairs.push((m.uid, uid));
     }
-    Ok(copies
+    Ok(Copied {
+        dest_uid_validity: dest.uid_validity,
+        pairs,
+    })
+}
+
+/// A move: copy, then remove the copied messages from the source.
+fn move_(state: &mut State, selected: &Option<String>, uids: &[u32], to: &str) -> Result<Copied> {
+    state.require("MOVE")?;
+    let moved = copy(state, selected, uids, to)?;
+    let src = state.selected(selected)?;
+    for (uid, _) in &moved.pairs {
+        src.messages
+            .remove(uid);
+    }
+    src.bump_modseq();
+    Ok(moved)
+}
+
+/// COPYUID for `c`, on a server with UIDPLUS.
+fn copy_uid(state: &State, c: Copied) -> Option<CopyUid> {
+    (state.has("UIDPLUS")
+        && !c
+            .pairs
+            .is_empty())
+    .then_some(CopyUid {
+        uid_validity: c.dest_uid_validity,
+        uids: c.pairs,
+    })
+}
+
+/// `flags` without those the server cannot store permanently.
+fn storable(state: &State, flags: &[String]) -> Vec<String> {
+    let sel = SelectedMailbox {
+        permanent_flags: state
+            .permanent_flags
+            .clone(),
+        ..SelectedMailbox::default()
+    };
+    flags
         .iter()
-        .map(|m| m.uid)
-        .collect())
+        .filter(|f| sel.can_store(f))
+        .cloned()
+        .collect()
 }
 
 impl MailServer for FakeSession {
@@ -1001,10 +1106,10 @@ impl MailServer for FakeSession {
             }
             let i = st
                 .find(mailbox)
-                .ok_or_else(|| no(format!("Mailbox doesn't exist: {mailbox}")))?;
+                .ok_or_else(|| no(format!("[NONEXISTENT] Mailbox doesn't exist: {mailbox}")))?;
             let mb = &st.mailboxes[i];
             if !mb.selectable {
-                return Err(no(format!("Mailbox is not selectable: {mailbox}")));
+                return Err(no(format!("[CANNOT] Mailbox is not selectable: {mailbox}")));
             }
             *selected = Some(
                 mb.name
@@ -1017,6 +1122,9 @@ impl MailServer for FakeSession {
                 uid_validity: Some(mb.uid_validity),
                 uid_next: Some(mb.uid_next),
                 highest_modseq: condstore.then_some(mb.highest_modseq),
+                permanent_flags: st
+                    .permanent_flags
+                    .clone(),
             })
         })
         .await
@@ -1024,6 +1132,15 @@ impl MailServer for FakeSession {
 
     async fn search(&mut self, query: &str) -> Result<Vec<u32>> {
         self.run(Op::Search, |st, selected| {
+            // Like real servers: 8-bit search text needs a CHARSET.
+            if !query.is_ascii()
+                && !query
+                    .trim_start()
+                    .to_ascii_uppercase()
+                    .starts_with("CHARSET")
+            {
+                return Err(bad("[BADCHARSET] 8-bit text in SEARCH without CHARSET"));
+            }
             let gmail = st.has("X-GM-EXT-1");
             search::search(query, st.selected(selected)?, gmail)
         })
@@ -1096,11 +1213,46 @@ impl MailServer for FakeSession {
         .await
     }
 
+    async fn fetch_flags_of(&mut self, uids: &[u32]) -> Result<Vec<FlagUpdate>> {
+        if uids.is_empty() {
+            return Ok(vec![]);
+        }
+        self.run(Op::FetchFlags, |st, selected| {
+            let condstore = st.has("CONDSTORE");
+            let mb = st.selected(selected)?;
+            Ok(uids
+                .iter()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .filter_map(|u| {
+                    mb.messages
+                        .get(u)
+                })
+                .map(|m| FlagUpdate {
+                    uid: m.uid,
+                    flags: m
+                        .flags
+                        .iter()
+                        .cloned()
+                        .collect(),
+                    modseq: condstore.then_some(m.modseq),
+                })
+                .collect())
+        })
+        .await
+    }
+
     async fn store_flags(&mut self, uids: &[u32], op: FlagOp, flags: &[String]) -> Result<()> {
         if uids.is_empty() || flags.is_empty() {
             return Ok(());
         }
         self.run(Op::Store, |st, selected| {
+            // Flags the server cannot keep are dropped from additions, silently.
+            let flags = match op {
+                FlagOp::Remove => flags.to_vec(),
+                FlagOp::Add | FlagOp::Replace => storable(st, flags),
+            };
+            let flags = &flags;
             store(st.selected(selected)?, uids, |m| {
                 let before = m
                     .flags
@@ -1146,15 +1298,24 @@ impl MailServer for FakeSession {
 
     async fn move_uids(&mut self, uids: &[u32], to: &str) -> Result<()> {
         self.run(Op::Move, |st, selected| {
-            st.require("MOVE")?;
-            let moved = copy(st, selected, uids, to)?;
-            let src = st.selected(selected)?;
-            for uid in moved {
-                src.messages
-                    .remove(&uid);
-            }
-            src.bump_modseq();
+            move_(st, selected, uids, to)?;
             Ok(())
+        })
+        .await
+    }
+
+    async fn copy_uids_report(&mut self, uids: &[u32], to: &str) -> Result<Option<CopyUid>> {
+        self.run(Op::Copy, |st, selected| {
+            let c = copy(st, selected, uids, to)?;
+            Ok(copy_uid(st, c))
+        })
+        .await
+    }
+
+    async fn move_uids_report(&mut self, uids: &[u32], to: &str) -> Result<Option<CopyUid>> {
+        self.run(Op::Move, |st, selected| {
+            let c = move_(st, selected, uids, to)?;
+            Ok(copy_uid(st, c))
         })
         .await
     }
@@ -1186,7 +1347,7 @@ impl MailServer for FakeSession {
     async fn append(&mut self, mailbox: &str, flags: &[String], raw: &[u8]) -> Result<()> {
         self.run(Op::Append, |st, _| {
             let mut set = BTreeSet::new();
-            change_set(&mut set, FlagOp::Add, flags);
+            change_set(&mut set, FlagOp::Add, &storable(st, flags));
             st.mailbox(mailbox)?
                 .insert(
                     raw.to_vec(),
