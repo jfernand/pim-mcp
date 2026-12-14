@@ -78,21 +78,42 @@ async fn run() -> anyhow::Result<()> {
         .init();
     tls::init();
 
-    let engine = start_engine()?;
+    let (engine, background) = start_engine()?;
     let service = server::EmailServer::new(engine)
         .serve(rmcp::transport::stdio_pipes())
         .await?;
-    service
+    let waited = service
         .waiting()
-        .await?;
+        .await;
+    // stdin closed (or the service failed): stop the worker and background tasks and flush
+    // the cache before exiting.
+    if let Some(b) = background {
+        b.shutdown()
+            .await;
+    }
+    waited?;
     Ok(())
+}
+
+/// What runs alongside the server when the cache is on, stopped at shutdown.
+struct Running {
+    background: background::Background,
+    worker: tokio::task::JoinHandle<()>,
+}
+
+impl Running {
+    async fn shutdown(self) {
+        self.background
+            .shutdown([self.worker])
+            .await;
+    }
 }
 
 /// Load the configuration and, unless the cache is disabled or held by another process, open
 /// the cache and queue, replay pending commands, and start the worker and background sync.
 /// Problems with the cache or queue never stop the server: it runs uncached, as it did before
 /// the cache existed, and says why in the log.
-fn start_engine() -> anyhow::Result<Arc<Engine>> {
+fn start_engine() -> anyhow::Result<(Arc<Engine>, Option<Running>)> {
     let config = Config::load()?;
     let cache_config = config
         .cache
@@ -105,24 +126,24 @@ fn start_engine() -> anyhow::Result<Arc<Engine>> {
             } else {
                 tracing::info!("{why}");
             }
-            return Ok(Arc::new(Engine::with_config(config)));
+            return Ok((Arc::new(Engine::with_config(config)), None));
         }
         Opened::Unusable(why) => {
             tracing::error!("{why}");
-            return Ok(Arc::new(Engine::with_config(config)));
+            return Ok((Arc::new(Engine::with_config(config)), None));
         }
     };
     for note in &stores.notes {
         tracing::warn!("{note}");
     }
     match start_cached(config.clone(), &cache_config, stores) {
-        Ok(engine) => Ok(engine),
+        Ok((engine, running)) => Ok((engine, Some(running))),
         Err(e) => {
             tracing::error!(
                 "could not start the local cache and command queue ({e:#}); running without \
                  them. Pending changes stay in the queue for the next start"
             );
-            Ok(Arc::new(Engine::with_config(config)))
+            Ok((Arc::new(Engine::with_config(config)), None))
         }
     }
 }
@@ -133,7 +154,7 @@ fn start_cached(
     config: Config,
     cache_config: &CacheConfig,
     stores: stores::Stores,
-) -> anyhow::Result<Arc<Engine>> {
+) -> anyhow::Result<(Arc<Engine>, Running)> {
     let queue = Arc::new(Queue::open(
         stores
             .queue
@@ -147,12 +168,12 @@ fn start_cached(
     );
     handle.freshness = Duration::from_secs(cache_config.freshness_secs);
     let engine = Arc::new(Engine::with_config(config).with_cache(handle));
-    engine.start_worker(WorkerConfig::default())?;
-    background::spawn_background(
+    let worker = engine.start_worker(WorkerConfig::default())?;
+    let background = background::spawn_background(
         &engine,
         stores.cache,
         stores.queue,
         BackgroundOptions::default(),
     );
-    Ok(engine)
+    Ok((engine, Running { background, worker }))
 }
