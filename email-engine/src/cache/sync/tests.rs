@@ -2,7 +2,7 @@
 //! write, server faults, replay, and a property test of random server changes.
 
 use std::collections::BTreeSet;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Duration, FixedOffset};
 use proptest::prelude::*;
@@ -10,6 +10,7 @@ use proptest::prelude::*;
 use super::*;
 use crate::cache::MemCache;
 use crate::cache::memory::Snapshot;
+use crate::cache::queue::{MemQueue, Op as QOp, Queue, State};
 use crate::fake::{Failure, FakeServer, Fault, Op, rfc822};
 use crate::imap::SpecialUse;
 use crate::mail_server::FlagOp;
@@ -111,6 +112,12 @@ fn state(c: &MemCache) -> Option<MailboxState> {
 /// sync can leave some there); each with the server's flags and subject; nothing else; and a
 /// checkpoint whose counts agree.
 fn assert_mirrors(s: &FakeServer, c: &MemCache) {
+    assert_mirrors_except(s, c, &BTreeSet::new());
+}
+
+/// [`assert_mirrors`], except that `removed` (UIDs live commands removed locally) must be
+/// absent.
+fn assert_mirrors_except(s: &FakeServer, c: &MemCache, removed: &BTreeSet<u32>) {
     let mb = s
         .mailbox(INBOX)
         .unwrap();
@@ -123,8 +130,14 @@ fn assert_mirrors(s: &FakeServer, c: &MemCache) {
         .messages
         .keys()
         .copied()
-        .filter(|&u| u >= st.backfill_below)
+        .filter(|&u| u >= st.backfill_below && !removed.contains(&u))
         .collect();
+    assert!(
+        cached
+            .iter()
+            .all(|u| !removed.contains(u)),
+        "a locally removed message was resurrected"
+    );
     assert_eq!(
         cached
             .iter()
@@ -572,7 +585,8 @@ async fn first_sync_window_then_backfill_newest_first() {
     );
     assert_mirrors(&s, &c);
 
-    // backfill: Some(0) leaves the gap alone, and an unchanged mailbox skips SEARCH.
+    // backfill: Some(0) leaves the gap alone. With a backfill pending, SEARCH is not skipped:
+    // only it can tell whether a covered message is missing.
     s.clear_calls();
     let r = sync_with(
         &s,
@@ -584,13 +598,14 @@ async fn first_sync_window_then_backfill_newest_first() {
     )
     .await
     .unwrap();
-    assert!(r.unchanged);
+    assert!(!r.unchanged);
+    assert_eq!(r.fetched, 0);
     assert_eq!(
         r.state
             .backfill_below,
         4
     );
-    assert_eq!(s.count(Op::Search), 0);
+    assert_eq!(s.count(Op::Search), 1);
 
     let r = sync_with(&s, &c, &o)
         .await
@@ -849,16 +864,157 @@ async fn replay_runs_before_the_checkpoint_and_nothing_resurrects() {
         7
     );
 
-    // The command has completed (no more replay): later syncs do not bring it back, even
-    // when its flags change or other mail arrives.
-    store(&s, &[2], FlagOp::Add, &["\\Flagged"]).await;
-    add(&s, 7, false);
-    sync(&s, &c).await;
+    // While the command is pending, a mailbox the server left unchanged still does the
+    // full pass (the cache is one short of EXISTS), and replay removes the refetched message
+    // again: it never shows up in the checkpointed cache.
+    s.clear_calls();
+    let r = sync_mailbox(&mut s.session(), &c, &replay, A, INBOX, &opts())
+        .await
+        .unwrap();
+    assert!(!r.unchanged);
+    assert_eq!(r.fetched, 1);
     assert_eq!(
         c.uids(A, INBOX, uidv)
             .unwrap(),
-        vec![1, 3, 4, 5, 6, 7]
+        vec![1, 3, 4, 5, 6]
     );
+
+    // The command failed or was discarded (no more replay): the next ordinary sync restores
+    // the message with the server's current flags.
+    store(&s, &[2], FlagOp::Add, &["\\Flagged"]).await;
+    let r = sync(&s, &c).await;
+    assert_eq!(r.fetched, 1);
+    assert_eq!(r.expunged, 0);
+    assert_eq!(
+        c.uids(A, INBOX, uidv)
+            .unwrap(),
+        vec![1, 2, 3, 4, 5, 6]
+    );
+    assert!(
+        c.flags(A, INBOX, uidv, 2)
+            .unwrap()
+            .unwrap()
+            .has("\\Flagged")
+    );
+    assert_mirrors(&s, &c);
+
+    // Healed and consistent again: the shortcut is back.
+    let r = sync(&s, &c).await;
+    assert!(r.unchanged);
+}
+
+/// A local removal with no command behind it (as after a failed Expunge) is restored by the
+/// next sync, even though UIDNEXT and EXISTS did not change.
+#[tokio::test]
+async fn locally_removed_message_without_a_command_is_restored() {
+    let s = server(4);
+    let c = MemCache::new();
+    sync(&s, &c).await;
+    let uidv = state(&c)
+        .unwrap()
+        .uidvalidity;
+    c.remove_messages(A, INBOX, uidv, &[1, 3])
+        .unwrap();
+    let r = sync(&s, &c).await;
+    assert!(!r.unchanged);
+    assert_eq!(r.fetched, 2);
+    assert_mirrors(&s, &c);
+    assert_eq!(c.snapshot(), reference(&s).await);
+}
+
+/// End to end with the real queue as the replay hook: enqueue an Expunge, sync (the message
+/// stays gone though the server has it), fail the command and sync (it is back), discard a
+/// pending one and sync (back too), and a UIDVALIDITY reset fails stale commands.
+#[tokio::test]
+async fn queue_as_replay_hook() {
+    let s = server(4);
+    let c = MemCache::new();
+    let q = Queue::open(Arc::new(MemQueue::new())).unwrap();
+    run(&s, &c, &q, &opts())
+        .await
+        .unwrap();
+    let uidv = state(&c)
+        .unwrap()
+        .uidvalidity;
+    let expunge_op = |uid: u32| QOp::Expunge {
+        mailbox: INBOX.to_owned(),
+        uidvalidity: uidv,
+        uids: vec![uid],
+    };
+    let cached = |c: &MemCache| {
+        c.uids(A, INBOX, uidv)
+            .unwrap()
+    };
+
+    // 1–2: enqueue removes locally; sync keeps it removed although the server has it.
+    let e2 = q
+        .enqueue(A, expunge_op(2), &c)
+        .unwrap();
+    let e3 = q
+        .enqueue(A, expunge_op(3), &c)
+        .unwrap();
+    assert_eq!(cached(&c), vec![1, 4]);
+    let r = run(&s, &c, &q, &opts())
+        .await
+        .unwrap();
+    assert_eq!(cached(&c), vec![1, 4]);
+    assert_eq!(
+        r.state
+            .exists,
+        2
+    );
+    assert_eq!(s.uids(INBOX), vec![1, 2, 3, 4]);
+
+    // 3: command 2 fails permanently, command 3 is discarded: both messages come back.
+    let stored = q
+        .store()
+        .get(
+            e2.command
+                .seq,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(
+        q.transition(
+            e2.command
+                .seq,
+            stored.version,
+            State::Failed { error: "NO".into() }
+        )
+        .unwrap()
+    );
+    q.remove(
+        e3.command
+            .seq,
+    )
+    .unwrap();
+    run(&s, &c, &q, &opts())
+        .await
+        .unwrap();
+    assert_eq!(cached(&c), vec![1, 2, 3, 4]);
+    assert_mirrors(&s, &c);
+
+    // 4: a pending command under the old UIDVALIDITY fails when the server resets it.
+    let e1 = q
+        .enqueue(A, expunge_op(1), &c)
+        .unwrap();
+    s.reset_uid_validity(INBOX);
+    let r = run(&s, &c, &q, &opts())
+        .await
+        .unwrap();
+    assert_eq!(r.uidvalidity_changed, Some(uidv));
+    let st = q
+        .store()
+        .get(
+            e1.command
+                .seq,
+        )
+        .unwrap()
+        .unwrap()
+        .command
+        .state;
+    assert!(matches!(st, State::Failed { .. }), "{st:?}");
+    assert_mirrors(&s, &c);
 }
 
 #[tokio::test]
@@ -1038,6 +1194,15 @@ enum Step {
     Crash {
         n: usize,
     },
+    /// Enqueue an Expunge of a cached message (removed locally, still on the server).
+    LocalExpunge {
+        pick: usize,
+    },
+    /// A queued command fails permanently (`fail`) or is discarded.
+    Settle {
+        pick: usize,
+        fail: bool,
+    },
 }
 
 fn step() -> impl Strategy<Value = Step> {
@@ -1050,13 +1215,45 @@ fn step() -> impl Strategy<Value = Step> {
         1 => any::<bool>().prop_map(Step::Condstore),
         3 => Just(Step::Sync),
         2 => (0..12usize).prop_map(|n| Step::Crash { n }),
+        2 => any::<usize>().prop_map(|pick| Step::LocalExpunge { pick }),
+        1 => (any::<usize>(), any::<bool>()).prop_map(|(pick, fail)| Step::Settle { pick, fail }),
     ]
+}
+
+/// UIDs that live Expunge commands under the server's current UIDVALIDITY remove locally.
+fn removed_by(q: &Queue, s: &FakeServer) -> BTreeSet<u32> {
+    let uidv = s
+        .mailbox(INBOX)
+        .unwrap()
+        .uid_validity;
+    q.list(Some(A))
+        .unwrap()
+        .into_iter()
+        .filter(|st| {
+            st.command
+                .state
+                .is_live()
+        })
+        .filter_map(|st| {
+            match st
+                .command
+                .op
+            {
+                QOp::Expunge {
+                    uidvalidity, uids, ..
+                } if uidvalidity == uidv => Some(uids),
+                _ => None,
+            }
+        })
+        .flatten()
+        .collect()
 }
 
 async fn run_steps(initial: u32, steps: Vec<Step>, o: SyncOptions) {
     const FLAGS: [&str; 3] = ["\\Seen", "\\Flagged", "$Work"];
     let s = server(initial);
     let c = MemCache::new();
+    let q = Queue::open(Arc::new(MemQueue::new())).unwrap();
     let mut next = initial + 1;
     let mut toggled = false;
     for st in steps {
@@ -1090,15 +1287,54 @@ async fn run_steps(initial: u32, steps: Vec<Step>, o: SyncOptions) {
                 }
             }
             Step::Sync => {
-                sync_with(&s, &c, &o)
+                run(&s, &c, &q, &o)
                     .await
                     .unwrap();
-                assert_mirrors(&s, &c);
+                assert_mirrors_except(&s, &c, &removed_by(&q, &s));
+            }
+            Step::LocalExpunge { pick: p } => {
+                if let Some(st) = state(&c) {
+                    let cached = c
+                        .uids(A, INBOX, st.uidvalidity)
+                        .unwrap();
+                    if !cached.is_empty() {
+                        let op = QOp::Expunge {
+                            mailbox: INBOX.to_owned(),
+                            uidvalidity: st.uidvalidity,
+                            uids: vec![cached[p % cached.len()]],
+                        };
+                        q.enqueue(A, op, &c)
+                            .unwrap();
+                    }
+                }
+            }
+            Step::Settle { pick: p, fail } => {
+                let cmds = q
+                    .list(Some(A))
+                    .unwrap();
+                if !cmds.is_empty() {
+                    let st = &cmds[p % cmds.len()];
+                    if fail {
+                        q.transition(
+                            st.command
+                                .seq,
+                            st.version,
+                            State::Failed { error: "NO".into() },
+                        )
+                        .unwrap();
+                    } else {
+                        q.remove(
+                            st.command
+                                .seq,
+                        )
+                        .unwrap();
+                    }
+                }
             }
             Step::Crash { n } => {
                 let before = state(&c);
                 c.fail_writes_after(n);
-                if sync_with(&s, &c, &o)
+                if run(&s, &c, &q, &o)
                     .await
                     .is_err()
                 {
@@ -1114,7 +1350,7 @@ async fn run_steps(initial: u32, steps: Vec<Step>, o: SyncOptions) {
         ..o
     };
     for _ in 0..2 {
-        sync_with(&s, &c, &o)
+        run(&s, &c, &q, &o)
             .await
             .unwrap();
     }
@@ -1123,8 +1359,13 @@ async fn run_steps(initial: u32, steps: Vec<Step>, o: SyncOptions) {
             .unwrap()
             .backfill_pending()
     );
-    assert_mirrors(&s, &c);
-    let (mut got, mut want) = (c.snapshot(), reference(&s).await);
+    assert_mirrors_except(&s, &c, &removed_by(&q, &s));
+    // A from-scratch sync with the same queue: server state + every live command.
+    let fresh = MemCache::new();
+    run(&s, &fresh, &q, &opts())
+        .await
+        .unwrap();
+    let (mut got, mut want) = (c.snapshot(), fresh.snapshot());
     if toggled {
         // A pass without CONDSTORE that crashed after rewriting flags records leaves their
         // MODSEQ unset, and once CONDSTORE is back CHANGEDSINCE does not return them again.

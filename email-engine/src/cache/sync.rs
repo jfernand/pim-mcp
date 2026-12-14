@@ -10,6 +10,11 @@
 //! `backfill_below..uidnext` is cached (or was removed locally by a pending command), its
 //! flags are current as of `highest_modseq`, and nothing under another UIDVALIDITY is stored.
 //!
+//! The cache heals itself: a message of that range missing from the cache — removed by a
+//! command's `apply_local` that has since failed or been discarded — is fetched again by the
+//! next sync, and replay removes it again while its command is still live. So undoing a
+//! command's local effect is just an ordinary sync.
+//!
 //! New mail is found by diffing `UID SEARCH ALL` — which the expunge pass needs anyway —
 //! against the checkpoint, rather than with `UID SEARCH UID n:*`: when `n` is above every UID,
 //! `n:*` still matches the highest message (RFC 3501's `*`), and filtering `uid >= uidnext`
@@ -20,6 +25,7 @@ use std::collections::BTreeSet;
 use anyhow::{Result, anyhow};
 use chrono::Utc;
 
+use super::queue::Queue;
 use super::{CacheTables, CachedMailboxInfo, CachedMessage, MailboxList, MailboxState};
 use crate::envelope::FlagState;
 use crate::imap::MailboxInfo;
@@ -91,6 +97,14 @@ where
     }
 }
 
+/// The command queue as sync's replay hook: [`Queue::replay_mailbox`] fails the commands
+/// queued under another UIDVALIDITY, then re-applies the live ones touching the mailbox.
+impl Replay for Queue {
+    fn replay(&self, cache: &dyn CacheTables, acct: &str, mbox: &str, uidv: u32) -> Result<()> {
+        self.replay_mailbox(cache, acct, mbox, uidv)
+    }
+}
+
 /// What a completed [`sync_mailbox`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncReport {
@@ -102,9 +116,11 @@ pub struct SyncReport {
     /// The cached UIDVALIDITY it replaced, if the server's had changed. Everything cached
     /// under it is gone, and commands queued against it can no longer apply.
     pub uidvalidity_changed: Option<u32>,
-    /// UIDNEXT and EXISTS were unchanged, so `UID SEARCH ALL` was skipped.
+    /// UIDNEXT and EXISTS were unchanged and the cache held as many messages as the server,
+    /// so `UID SEARCH ALL` was skipped.
     pub unchanged: bool,
-    /// Messages whose summaries were fetched and written.
+    /// Messages whose summaries were fetched and written: new mail, backfill, and covered
+    /// messages missing from the cache (healed; replay may remove them again).
     pub fetched: usize,
     /// Cached messages whose flags record was rewritten.
     pub flags_updated: usize,
@@ -158,14 +174,24 @@ where
         expunged: 0,
     };
 
-    // Same UIDNEXT means nothing arrived; with the same EXISTS too, nothing was expunged.
-    report.unchanged = prev
-        .as_ref()
-        .is_some_and(|p| {
-            sel.uid_next == Some(p.uidnext)
+    // Same UIDNEXT means nothing arrived; with the same EXISTS too, nothing was expunged. If
+    // the cache then holds as many messages as the server, none is missing either (a local
+    // removal leaves EXISTS alone); with a backfill pending that can't be told without SEARCH.
+    report.unchanged = match &prev {
+        Some(p)
+            if sel.uid_next == Some(p.uidnext)
                 && sel.exists == p.server_exists
-                && (p.backfill_below == 0 || opts.backfill == Some(0))
-        });
+                && p.backfill_below == 0 =>
+        {
+            cache
+                .uids(acct, mbox, uidv)?
+                .iter()
+                .filter(|&&u| u < p.uidnext)
+                .count()
+                == sel.exists as usize
+        }
+        _ => false,
+    };
 
     let (uidnext, backfill_below) = match &prev {
         Some(p) if report.unchanged => (p.uidnext, p.backfill_below),
@@ -180,10 +206,17 @@ where
             let (wanted, limit) = match &prev {
                 None => (all.clone(), opts.max_initial),
                 Some(p) => {
+                    // New mail, and covered messages missing from the cache (healing).
+                    let cached: BTreeSet<u32> = cache
+                        .uids(acct, mbox, uidv)?
+                        .into_iter()
+                        .collect();
                     let new = all
                         .iter()
                         .copied()
-                        .filter(|&u| u >= p.uidnext);
+                        .filter(|&u| {
+                            u >= p.uidnext || (u >= p.backfill_below && !cached.contains(&u))
+                        });
                     let older = all
                         .iter()
                         .copied()
