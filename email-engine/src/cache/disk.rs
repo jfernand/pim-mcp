@@ -150,16 +150,28 @@ fn condition_failed(e: &yabiir_tables::Error) -> bool {
     )
 }
 
-/// Make every file in `dir` 0600. yabiir creates its files with the process umask; the
-/// directory's 0700 is what keeps others out, this keeps the files private too should the
-/// directory's mode ever be loosened. Run after open and after every sync / merge, which may
-/// have started new files.
+/// Whether `name` is one of yabiir's files: data and hint files, and the lock file.
+fn is_store_file(name: &str) -> bool {
+    name.ends_with(".bitcask.data") || name.ends_with(".bitcask.hint") || name == ".bitcask.lock"
+}
+
+/// Make yabiir's files in `dir` 0600 (only those: the directory may be one the user named).
+/// yabiir creates its files with the process umask; the directory's 0700 is what keeps
+/// others out, this keeps the files private too should the directory's mode ever be loosened.
+/// Run after open and after every sync / merge, which may have started new files.
 fn restrict_files(dir: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         for entry in std::fs::read_dir(dir).with_context(|| format!("listing {}", dir.display()))? {
             let entry = entry?;
+            if !is_store_file(
+                &entry
+                    .file_name()
+                    .to_string_lossy(),
+            ) {
+                continue;
+            }
             let meta = entry.metadata()?;
             if meta.is_file()
                 && meta
@@ -192,7 +204,7 @@ fn remove_store_files(dir: &Path) -> Result<()> {
         let entry = entry?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name.ends_with(".bitcask.data") || name.ends_with(".bitcask.hint") {
+        if is_store_file(&name) && name != ".bitcask.lock" {
             std::fs::remove_file(entry.path()).with_context(|| {
                 format!(
                     "removing {}",

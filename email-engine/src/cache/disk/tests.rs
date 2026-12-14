@@ -281,6 +281,23 @@ fn directories_are_0700_and_files_0600() {
     drop(q);
 }
 
+#[cfg(unix)]
+#[test]
+fn files_that_are_not_the_stores_keep_their_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_t, dir) = tmp();
+    std::fs::create_dir_all(&dir).unwrap();
+    let foreign = dir.join("notes.txt");
+    std::fs::write(&foreign, "mine").unwrap();
+    std::fs::set_permissions(&foreign, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let c = DiskCache::open(&dir).unwrap();
+    fill(&c);
+    c.sync()
+        .unwrap();
+    assert_eq!(mode(&foreign), 0o644);
+    assert_eq!(mode(&dir.join(".bitcask.lock")), 0o600);
+}
+
 #[test]
 fn queue_survives_reopen_with_its_versions() {
     let (_t, dir) = tmp();
