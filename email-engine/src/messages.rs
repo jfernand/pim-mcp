@@ -46,7 +46,7 @@ pub struct MessagePage {
     /// How many messages matched in total, before paging.
     pub total: usize,
     pub messages: Vec<MessageSummary>,
-    /// Served from the cache because the server could not be reached: why.
+    /// Served from the cache because syncing the mailbox failed: why.
     pub stale: Option<String>,
     /// A local body-text search that could not look at every message.
     pub partial: Option<Partial>,

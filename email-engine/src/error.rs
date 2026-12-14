@@ -41,3 +41,24 @@ impl fmt::Display for SetupNeeded {
 }
 
 impl std::error::Error for SetupNeeded {}
+
+/// The server refused the account's credentials (IMAP `NO` / `BAD` to LOGIN or
+/// AUTHENTICATE), as opposed to not being reachable. The text is the whole message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginRejected(pub String);
+
+impl fmt::Display for LoginRejected {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LoginRejected {}
+
+/// Whether `e` means the account needs the user's attention (setup incomplete or credentials
+/// refused) rather than a server that could not be reached. Serving cached data as merely
+/// "stale" would hide such an error.
+pub fn needs_user(e: &anyhow::Error) -> bool {
+    e.chain()
+        .any(|c| c.is::<SetupNeeded>() || c.is::<LoginRejected>())
+}

@@ -698,14 +698,14 @@ fn summary_json(s: &MessageSummary) -> Value {
 
 /// The `stale` note of a message read from the cache because syncing its mailbox failed.
 fn stale_read_note(why: &str) -> String {
-    format!("the server could not be reached to refresh ({why}); served from the local cache")
+    format!("the last sync failed ({why}); served from the local cache as of its last sync")
 }
 
 /// Say when a page came from the cache without the server, or covers only part of a mailbox.
 fn cache_notes(v: &mut Value, page: &MessagePage) {
     if let Some(why) = &page.stale {
         v["stale"] = json!(format!(
-            "the server could not be reached ({why}); these results are from the local cache \
+            "the last sync failed ({why}); these results are from the local cache \
              as of its last sync"
         ));
     }
@@ -713,8 +713,8 @@ fn cache_notes(v: &mut Value, page: &MessagePage) {
         v["partial"] = json!({
             "searched": p.searched,
             "of": p.of,
-            "note": "body text is only cached for messages already read; the server could not be \
-                     reached to search the rest",
+            "note": "body text is only cached for messages already read, and the server could \
+                     not search the rest because the last sync failed",
         });
     }
 }
@@ -810,8 +810,8 @@ fn open_browser(url: &str) {
 }
 
 impl EmailServer {
-    /// Sync `mailbox` first if `refresh` is set and the cache is on. Returns why the server
-    /// could not be reached, if it could not.
+    /// Sync `mailbox` first if `refresh` is set and the cache is on. Returns why the sync
+    /// failed, if it did and the cache is served instead.
     async fn refresh(
         &self,
         account: &Account,
@@ -1651,7 +1651,7 @@ impl EmailServer {
         });
         if let Some(why) = &s.stale {
             v["stale"] = json!(format!(
-                "the server could not be reached ({why}); the cache is as of its last sync"
+                "the last sync failed ({why}); the cache is as of its last successful sync"
             ));
         }
         done(v)

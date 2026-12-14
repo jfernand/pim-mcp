@@ -63,4 +63,4 @@ pub mod smtp;
 pub mod tls;
 
 pub use engine::{Engine, LoginState};
-pub use error::SetupNeeded;
+pub use error::{LoginRejected, SetupNeeded};

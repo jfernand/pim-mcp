@@ -603,7 +603,9 @@ impl Connector for FakeConnector {
             None | Some(Failure::Ignore) => Ok(self
                 .server
                 .session()),
-            Some(Failure::No(msg)) => bail!("IMAP login failed: {}", no(msg)),
+            Some(Failure::No(msg)) => {
+                Err(crate::error::LoginRejected(format!("IMAP login failed: {}", no(msg))).into())
+            }
             Some(Failure::Disconnect | Failure::DisconnectAfterApply) => Err(connection_lost()),
             Some(Failure::Hang | Failure::HangAfterApply) => {
                 tokio::time::sleep(CONNECT_TIMEOUT).await;

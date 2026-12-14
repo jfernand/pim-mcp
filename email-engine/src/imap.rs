@@ -14,6 +14,7 @@ use tokio_rustls::rustls::pki_types::ServerName;
 
 use crate::config::Account;
 use crate::envelope;
+use crate::error::LoginRejected;
 use crate::mail_server::{FlagOp, MailServer, Refused};
 use crate::oauth::xoauth2_string;
 
@@ -83,16 +84,29 @@ async fn open_session(account: &Account, cred: &Credential) -> Result<Session> {
         Credential::Password(pw) => client
             .login(account.username(), pw)
             .await
-            .map_err(|(e, _)| anyhow!("IMAP login failed: {e}"))?,
+            .map_err(|(e, _)| login_error(anyhow!("IMAP login failed: {e}"), &e))?,
         Credential::OauthToken(token) => {
             let auth = XOauth2(xoauth2_string(account.username(), token));
             client
                 .authenticate("XOAUTH2", &auth)
                 .await
-                .map_err(|(e, _)| anyhow!("IMAP XOAUTH2 authentication failed: {e}"))?
+                .map_err(|(e, _)| {
+                    login_error(anyhow!("IMAP XOAUTH2 authentication failed: {e}"), &e)
+                })?
         }
     };
     Ok(session)
+}
+
+/// `err`, as a [`LoginRejected`] when the server answered LOGIN / AUTHENTICATE with `NO` or
+/// `BAD` (a refusal, not a connection problem).
+fn login_error(err: anyhow::Error, e: &async_imap::error::Error) -> anyhow::Error {
+    match e {
+        async_imap::error::Error::No(_) | async_imap::error::Error::Bad(_) => {
+            LoginRejected(err.to_string()).into()
+        }
+        _ => err,
+    }
 }
 
 /// One cached IMAP session per account. Sessions are checked with NOOP before

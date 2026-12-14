@@ -97,7 +97,9 @@ pub struct Synced {
 impl<C: Connector> Engine<C> {
     /// Sync `mailbox` if its cache is older than the freshness interval, or always if
     /// `force`. Falls back to the cached data, marked stale, when the sync fails and the
-    /// mailbox was synced before. Errors without a cache.
+    /// mailbox was synced before — unless it failed because the account is not logged in or
+    /// its credentials were refused ([`crate::error::needs_user`]), which is an error. Errors
+    /// without a cache.
     pub async fn ensure_synced(
         &self,
         account: &Account,
@@ -140,6 +142,9 @@ impl<C: Connector> Engine<C> {
                 state: report.state,
                 stale: None,
             }),
+            // Not logged in, or the credentials were refused: the user has to act, so say so
+            // instead of quietly serving the cache.
+            (Err(e), Some(_)) if crate::error::needs_user(&e) => Err(e),
             (Err(e), Some(state)) => Ok(Synced {
                 state,
                 stale: Some(format!("{e:#}")),
@@ -652,6 +657,35 @@ mod tests {
         assert!(
             page.stale
                 .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn refused_credentials_are_an_error_not_stale_data() {
+        let t = setup();
+        t.engine
+            .list_messages(&t.account, "INBOX", false, 0, 10)
+            .await
+            .unwrap();
+        advance(120);
+        t.server
+            .fail_always(Op::Noop, Failure::Disconnect);
+        t.server
+            .fail_always(
+                Op::Connect,
+                Failure::No("[AUTHENTICATIONFAILED] invalid".into()),
+            );
+        let err = t
+            .engine
+            .list_messages(&t.account, "INBOX", false, 0, 10)
+            .await
+            .unwrap_err();
+        assert!(crate::error::needs_user(&err), "{err:#}");
+        assert!(
+            t.engine
+                .fetch_message(&t.account, "INBOX", 1, false)
+                .await
+                .is_err()
         );
     }
 
