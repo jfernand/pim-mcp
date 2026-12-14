@@ -44,6 +44,18 @@ pub struct MessagePage {
     /// How many messages matched in total, before paging.
     pub total: usize,
     pub messages: Vec<MessageSummary>,
+    /// Served from the cache because the server could not be reached: why.
+    pub stale: Option<String>,
+    /// A local body-text search that could not look at every message.
+    pub partial: Option<Partial>,
+}
+
+/// How much of a body-text search a local answer covers: only messages whose text is
+/// cached (those that have been read) can be searched without the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Partial {
+    pub searched: usize,
+    pub of: usize,
 }
 
 /// Search criteria, combined with AND. Everything empty matches all messages.
@@ -203,7 +215,7 @@ pub fn normalize_flag(name: &str) -> Result<String> {
     Ok(f)
 }
 
-fn summarize(s: &imap::Summary) -> MessageSummary {
+pub(crate) fn summarize(s: &imap::Summary) -> MessageSummary {
     let e = &s.envelope;
     let shown = |list: &[Addr]| -> Vec<String> {
         list.iter()
@@ -348,6 +360,12 @@ impl<C: Connector> Engine<C> {
         offset: usize,
         limit: usize,
     ) -> Result<MessagePage> {
+        if let Some(page) = self
+            .cached_list(account, mailbox, unread_only, offset, limit)
+            .await?
+        {
+            return Ok(page);
+        }
         let query = if unread_only { "UNSEEN" } else { "ALL" };
         self.page(account, mailbox, query, offset, limit)
             .await
@@ -363,6 +381,12 @@ impl<C: Connector> Engine<C> {
         limit: usize,
     ) -> Result<(String, MessagePage)> {
         let query = criteria.to_query(account.provider)?;
+        if let Some(page) = self
+            .cached_search(account, mailbox, criteria, limit)
+            .await?
+        {
+            return Ok((query, page));
+        }
         let page = self
             .page(account, mailbox, &query, 0, limit)
             .await?;
@@ -393,7 +417,12 @@ impl<C: Connector> Engine<C> {
                 .iter()
                 .map(summarize)
                 .collect();
-            Ok(MessagePage { total, messages })
+            Ok(MessagePage {
+                total,
+                messages,
+                stale: None,
+                partial: None,
+            })
         })
         .await
     }
@@ -406,6 +435,12 @@ impl<C: Connector> Engine<C> {
         uid: u32,
         mark_read: bool,
     ) -> Result<FetchedMessage> {
+        if let Some(m) = self
+            .cached_fetch(account, mailbox, uid, mark_read)
+            .await?
+        {
+            return Ok(m);
+        }
         self.with_session(account, Some(mailbox), async |s| {
             let (raw, flags) = s
                 .fetch_raw(uid)

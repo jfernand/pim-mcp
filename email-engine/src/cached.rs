@@ -1,0 +1,785 @@
+//! Reads served from the local cache (cache plan step 4.2).
+//!
+//! When the engine has a [`CacheHandle`] ([`Engine::with_cache`]), listing, searching and
+//! reading go through the cache: the mailbox is synced first if its last sync is older than
+//! the freshness interval (or when forced), and the answer comes from the cached tables. If
+//! the server cannot be reached but the mailbox was synced before, the cached data is served
+//! and marked stale. Without a handle every read goes to the server, exactly as before.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Result, anyhow};
+
+use crate::cache::queue::Queue;
+use crate::cache::search::{LocalCriteria, search_mailbox};
+use crate::cache::sync::{self, SyncOptions};
+use crate::cache::{CacheTables, CachedMessage, MailboxState};
+use crate::config::Account;
+use crate::engine::Engine;
+use crate::imap::Summary;
+use crate::mail_server::{Connector, FlagOp, MailServer};
+use crate::messages::{
+    FetchedMessage, MessagePage, MessageView, Partial, SearchCriteria, summarize,
+};
+
+/// The cache and queue an engine reads through.
+pub struct CacheHandle {
+    pub tables: Arc<dyn CacheTables>,
+    pub queue: Arc<Queue>,
+    /// A read syncs first if the mailbox's last sync is older than this.
+    pub freshness: Duration,
+    pub sync: SyncOptions,
+}
+
+/// A mailbox's checkpoint after [`Engine::ensure_synced`].
+#[derive(Debug, Clone)]
+pub struct Synced {
+    pub state: MailboxState,
+    /// Set when the sync failed and the previous checkpoint's data is being served.
+    pub stale: Option<String>,
+}
+
+impl<C: Connector> Engine<C> {
+    /// Sync `mailbox` if its cache is older than the freshness interval, or always if
+    /// `force`. Falls back to the cached data, marked stale, when the sync fails and the
+    /// mailbox was synced before. Errors without a cache.
+    pub async fn ensure_synced(
+        &self,
+        account: &Account,
+        mailbox: &str,
+        force: bool,
+    ) -> Result<Synced> {
+        let h = self
+            .cache_handle()
+            .ok_or_else(|| anyhow!("the local cache is disabled"))?;
+        let cached = h
+            .tables
+            .mailbox_state(&account.id, mailbox)?;
+        let now = (h
+            .sync
+            .clock)();
+        if !force
+            && let Some(s) = &cached
+            && now.saturating_sub(s.last_sync)
+                < h.freshness
+                    .as_secs() as i64
+        {
+            return Ok(Synced {
+                state: s.clone(),
+                stale: None,
+            });
+        }
+        let tables = h
+            .tables
+            .clone();
+        let queue = h
+            .queue
+            .clone();
+        let synced = self
+            .with_session(account, None, async |s| {
+                sync::sync_mailbox(s, &*tables, &*queue, &account.id, mailbox, &h.sync).await
+            })
+            .await;
+        match (synced, cached) {
+            (Ok(report), _) => Ok(Synced {
+                state: report.state,
+                stale: None,
+            }),
+            (Err(e), Some(state)) => Ok(Synced {
+                state,
+                stale: Some(format!("{e:#}")),
+            }),
+            (Err(e), None) => Err(e),
+        }
+    }
+
+    /// A listing from the cache, or `None` when the engine has no cache or the mailbox is
+    /// only partly fetched (a backfill is pending), in which case the caller asks the server.
+    pub(crate) async fn cached_list(
+        &self,
+        account: &Account,
+        mailbox: &str,
+        unread_only: bool,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Option<MessagePage>> {
+        let Some(h) = self.cache_handle() else {
+            return Ok(None);
+        };
+        let synced = self
+            .ensure_synced(account, mailbox, false)
+            .await?;
+        if synced
+            .state
+            .backfill_pending()
+        {
+            return Ok(None);
+        }
+        let uidv = synced
+            .state
+            .uidvalidity;
+        let (total, page) = if unread_only {
+            let unread: Vec<CachedMessage> = h
+                .tables
+                .page(&account.id, mailbox, uidv, None, usize::MAX)?
+                .into_iter()
+                .filter(|m| {
+                    !m.flags
+                        .has("\\Seen")
+                })
+                .collect();
+            let total = unread.len();
+            (
+                total,
+                unread
+                    .into_iter()
+                    .skip(offset)
+                    .take(limit)
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            let total = h
+                .tables
+                .uids(&account.id, mailbox, uidv)?
+                .len();
+            let page = h
+                .tables
+                .page(
+                    &account.id,
+                    mailbox,
+                    uidv,
+                    None,
+                    offset.saturating_add(limit),
+                )?
+                .into_iter()
+                .skip(offset)
+                .collect();
+            (total, page)
+        };
+        Ok(Some(MessagePage {
+            total,
+            messages: page
+                .iter()
+                .map(summary_of)
+                .collect(),
+            stale: synced.stale,
+            partial: None,
+        }))
+    }
+
+    /// A search answered from the cache, or `None` when it has to run on the server: no
+    /// cache, criteria the cache cannot evaluate, a pending backfill, or body-text criteria
+    /// over messages whose text is not cached while the server is reachable.
+    ///
+    /// When the server is unreachable, an incomplete local answer is returned marked
+    /// [`Partial`].
+    pub(crate) async fn cached_search(
+        &self,
+        account: &Account,
+        mailbox: &str,
+        criteria: &SearchCriteria,
+        limit: usize,
+    ) -> Result<Option<MessagePage>> {
+        let Some(h) = self.cache_handle() else {
+            return Ok(None);
+        };
+        let Some(local) = LocalCriteria::new(criteria)? else {
+            return Ok(None);
+        };
+        let synced = self
+            .ensure_synced(account, mailbox, false)
+            .await?;
+        if synced
+            .state
+            .backfill_pending()
+        {
+            return Ok(None);
+        }
+        let uidv = synced
+            .state
+            .uidvalidity;
+        let found = search_mailbox(&*h.tables, &account.id, mailbox, uidv, &local)?;
+        let partial = if found.complete() {
+            None
+        } else if synced
+            .stale
+            .is_none()
+        {
+            // The server can answer completely.
+            return Ok(None);
+        } else {
+            Some(Partial {
+                searched: found.searched,
+                of: found.candidates,
+            })
+        };
+        let mut messages = vec![];
+        for &uid in found
+            .uids
+            .iter()
+            .take(limit)
+        {
+            let (Some(envelope), Some(flags)) = (
+                h.tables
+                    .envelope(&account.id, mailbox, uidv, uid)?,
+                h.tables
+                    .flags(&account.id, mailbox, uidv, uid)?,
+            ) else {
+                continue;
+            };
+            messages.push(summary_of(&CachedMessage {
+                uid,
+                envelope,
+                flags,
+            }));
+        }
+        Ok(Some(MessagePage {
+            total: found
+                .uids
+                .len(),
+            messages,
+            stale: synced.stale,
+            partial,
+        }))
+    }
+
+    /// Read a message through the cache: the cached body if there is one, otherwise fetched
+    /// from the server and stored with its plain text. `None` without a cache.
+    ///
+    /// Marking it read goes to the server as before, and the cached flags follow.
+    pub(crate) async fn cached_fetch(
+        &self,
+        account: &Account,
+        mailbox: &str,
+        uid: u32,
+        mark_read: bool,
+    ) -> Result<Option<FetchedMessage>> {
+        let Some(h) = self.cache_handle() else {
+            return Ok(None);
+        };
+        let synced = self
+            .ensure_synced(account, mailbox, false)
+            .await?;
+        let uidv = synced
+            .state
+            .uidvalidity;
+        let acct = &account.id;
+        if !mark_read
+            && let Some(raw) = h
+                .tables
+                .body(acct, mailbox, uidv, uid)?
+        {
+            let flags = h
+                .tables
+                .flags(acct, mailbox, uidv, uid)?
+                .unwrap_or_default();
+            return Ok(Some(FetchedMessage {
+                raw,
+                flags: flags.flags,
+            }));
+        }
+        let (server_uidv, fetched) = self
+            .with_session(account, None, async |s| {
+                let selected = s
+                    .select(mailbox, false)
+                    .await
+                    .map_err(|e| anyhow!("could not open mailbox '{mailbox}': {e}"))?;
+                let (raw, mut flags) = s
+                    .fetch_raw(uid)
+                    .await?;
+                if mark_read {
+                    s.store_flags(&[uid], FlagOp::Add, &["\\Seen".into()])
+                        .await?;
+                    if !flags
+                        .iter()
+                        .any(|f| f.eq_ignore_ascii_case("\\Seen"))
+                    {
+                        flags.push("\\Seen".into());
+                    }
+                }
+                Ok((selected.uid_validity, FetchedMessage { raw, flags }))
+            })
+            .await?;
+        // Store only under the UIDVALIDITY the cache knows, and only for a cached message:
+        // a UID from another UIDVALIDITY names a different message.
+        if server_uidv == Some(uidv)
+            && let Some(mut flags) = h
+                .tables
+                .flags(acct, mailbox, uidv, uid)?
+        {
+            let text = MessageView::parse(&fetched.raw)
+                .map(|v| v.text)
+                .unwrap_or_default();
+            h.tables
+                .put_body(acct, mailbox, uidv, uid, &fetched.raw, &text)?;
+            if flags.flags != fetched.flags {
+                flags.flags = fetched
+                    .flags
+                    .clone();
+                h.tables
+                    .put_flags(acct, mailbox, uidv, uid, &flags)?;
+            }
+        }
+        Ok(Some(fetched))
+    }
+}
+
+fn summary_of(m: &CachedMessage) -> crate::messages::MessageSummary {
+    summarize(&Summary {
+        uid: m.uid,
+        envelope: m
+            .envelope
+            .clone(),
+        flags: m
+            .flags
+            .clone(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+    use crate::accounts::NewAccount;
+    use crate::cache::MemCache;
+    use crate::cache::queue::MemQueue;
+    use crate::config::{Config, Provider};
+    use crate::fake::{Failure, FakeConnector, FakeServer, Op, rfc822};
+
+    thread_local! {
+        static NOW: Cell<i64> = const { Cell::new(1_000_000) };
+    }
+
+    fn now() -> i64 {
+        NOW.with(Cell::get)
+    }
+
+    fn advance(secs: i64) {
+        NOW.with(|n| n.set(n.get() + secs));
+    }
+
+    fn account() -> Account {
+        NewAccount {
+            email: "me@example.com".into(),
+            provider: Some(Provider::Custom),
+            imap_host: Some("imap.example.com".into()),
+            smtp_host: Some("smtp.example.com".into()),
+            ..Default::default()
+        }
+        .resolve()
+        .unwrap()
+    }
+
+    struct Setup {
+        server: FakeServer,
+        engine: Engine<FakeConnector>,
+        account: Account,
+        cache: Arc<MemCache>,
+    }
+
+    fn setup() -> Setup {
+        let server = FakeServer::new();
+        for (from, subject, body) in [
+            ("Alice <alice@example.com>", "Lunch", "Pizza at noon"),
+            ("Bob <bob@example.com>", "Report", "Numbers attached"),
+            ("Carol <carol@example.com>", "Party", "Saturday"),
+        ] {
+            server.add_message("INBOX", rfc822(from, subject, body));
+        }
+        let account = account();
+        let cache = Arc::new(MemCache::new());
+        let queue = Arc::new(Queue::open(Arc::new(MemQueue::new())).unwrap());
+        let engine = Engine::with_connector(
+            Config {
+                accounts: vec![account.clone()],
+                ..Default::default()
+            },
+            server.connector(),
+        )
+        .with_cache(CacheHandle {
+            tables: cache.clone(),
+            queue,
+            freshness: Duration::from_secs(60),
+            sync: SyncOptions {
+                clock: now,
+                ..Default::default()
+            },
+        });
+        Setup {
+            server,
+            engine,
+            account,
+            cache,
+        }
+    }
+
+    fn uids(page: &MessagePage) -> Vec<u32> {
+        page.messages
+            .iter()
+            .map(|m| m.uid)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn listing_syncs_once_then_serves_from_the_cache() {
+        let t = setup();
+        let page = t
+            .engine
+            .list_messages(&t.account, "INBOX", false, 0, 2)
+            .await
+            .unwrap();
+        assert_eq!(uids(&page), vec![3, 2]);
+        assert_eq!(page.total, 3);
+        assert_eq!(page.messages[0].subject, "Party");
+        assert!(
+            page.stale
+                .is_none()
+        );
+
+        t.server
+            .clear_calls();
+        let next = t
+            .engine
+            .list_messages(&t.account, "INBOX", false, 2, 2)
+            .await
+            .unwrap();
+        assert_eq!(uids(&next), vec![1]);
+        assert_eq!(
+            t.server
+                .count(Op::Search)
+                + t.server
+                    .count(Op::FetchSummaries),
+            0,
+            "fresh: no server reads"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stale_cache_resyncs_and_sees_new_mail() {
+        let t = setup();
+        t.engine
+            .list_messages(&t.account, "INBOX", false, 0, 10)
+            .await
+            .unwrap();
+        t.server
+            .add_message("INBOX", rfc822("Dan <dan@example.com>", "New", "hi"));
+        let page = t
+            .engine
+            .list_messages(&t.account, "INBOX", false, 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(uids(&page), vec![3, 2, 1], "within the freshness interval");
+        advance(61);
+        let page = t
+            .engine
+            .list_messages(&t.account, "INBOX", false, 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(uids(&page), vec![4, 3, 2, 1]);
+    }
+
+    #[tokio::test]
+    async fn unread_only_filters_cached_flags() {
+        let t = setup();
+        t.engine
+            .fetch_message(&t.account, "INBOX", 2, true)
+            .await
+            .unwrap();
+        let page = t
+            .engine
+            .list_messages(&t.account, "INBOX", true, 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(uids(&page), vec![3, 1]);
+        assert_eq!(page.total, 2);
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_server_serves_the_cache_marked_stale() {
+        let t = setup();
+        t.engine
+            .list_messages(&t.account, "INBOX", false, 0, 10)
+            .await
+            .unwrap();
+        advance(120);
+        t.server
+            .fail_always(Op::Connect, Failure::Disconnect);
+        t.server
+            .fail_always(Op::Noop, Failure::Disconnect);
+        let page = t
+            .engine
+            .list_messages(&t.account, "INBOX", false, 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(uids(&page), vec![3, 2, 1]);
+        assert!(
+            page.stale
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn never_synced_and_unreachable_is_an_error() {
+        let t = setup();
+        t.server
+            .fail_always(Op::Connect, Failure::Disconnect);
+        assert!(
+            t.engine
+                .list_messages(&t.account, "INBOX", false, 0, 10)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn reading_stores_the_body_and_the_second_read_is_local() {
+        let t = setup();
+        let first = t
+            .engine
+            .fetch_message(&t.account, "INBOX", 1, false)
+            .await
+            .unwrap();
+        let uidv = t
+            .cache
+            .mailbox_state(
+                &t.account
+                    .id,
+                "INBOX",
+            )
+            .unwrap()
+            .unwrap()
+            .uidvalidity;
+        assert!(
+            t.cache
+                .text(
+                    &t.account
+                        .id,
+                    "INBOX",
+                    uidv,
+                    1
+                )
+                .unwrap()
+                .unwrap()
+                .contains("Pizza")
+        );
+        t.server
+            .clear_calls();
+        let second = t
+            .engine
+            .fetch_message(&t.account, "INBOX", 1, false)
+            .await
+            .unwrap();
+        assert_eq!(first.raw, second.raw);
+        assert_eq!(
+            t.server
+                .count(Op::FetchRaw),
+            0
+        );
+        assert!(
+            !t.server
+                .flags("INBOX", 1)
+                .unwrap()
+                .contains(&"\\Seen".to_string()),
+            "peek"
+        );
+    }
+
+    #[tokio::test]
+    async fn mark_read_goes_to_the_server_and_updates_cached_flags() {
+        let t = setup();
+        t.engine
+            .fetch_message(&t.account, "INBOX", 1, true)
+            .await
+            .unwrap();
+        assert!(
+            t.server
+                .flags("INBOX", 1)
+                .unwrap()
+                .contains(&"\\Seen".to_string())
+        );
+        let page = t
+            .engine
+            .list_messages(&t.account, "INBOX", false, 0, 10)
+            .await
+            .unwrap();
+        assert!(!page.messages[2].unread, "uid 1 is now read in the cache");
+    }
+
+    #[tokio::test]
+    async fn header_search_runs_locally() {
+        let t = setup();
+        t.engine
+            .list_messages(&t.account, "INBOX", false, 0, 10)
+            .await
+            .unwrap();
+        t.server
+            .clear_calls();
+        let (_, page) = t
+            .engine
+            .search(
+                &t.account,
+                "INBOX",
+                &SearchCriteria {
+                    from: Some("BOB".into()),
+                    ..Default::default()
+                },
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(uids(&page), vec![2]);
+        assert_eq!(
+            t.server
+                .count(Op::Search),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn body_search_uses_the_server_until_every_text_is_cached() {
+        let t = setup();
+        let crit = SearchCriteria {
+            body: Some("saturday".into()),
+            ..Default::default()
+        };
+        t.engine
+            .list_messages(&t.account, "INBOX", false, 0, 10)
+            .await
+            .unwrap();
+        t.server
+            .clear_calls();
+        let (_, page) = t
+            .engine
+            .search(&t.account, "INBOX", &crit, 10)
+            .await
+            .unwrap();
+        assert_eq!(uids(&page), vec![3]);
+        assert_eq!(
+            t.server
+                .count(Op::Search),
+            1,
+            "texts not cached: server search"
+        );
+
+        for uid in 1..=3 {
+            t.engine
+                .fetch_message(&t.account, "INBOX", uid, false)
+                .await
+                .unwrap();
+        }
+        t.server
+            .clear_calls();
+        let (_, page) = t
+            .engine
+            .search(&t.account, "INBOX", &crit, 10)
+            .await
+            .unwrap();
+        assert_eq!(uids(&page), vec![3]);
+        assert_eq!(
+            t.server
+                .count(Op::Search),
+            0,
+            "every text cached: local"
+        );
+        assert!(
+            page.partial
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn body_search_offline_is_partial() {
+        let t = setup();
+        t.engine
+            .fetch_message(&t.account, "INBOX", 3, false)
+            .await
+            .unwrap();
+        advance(120);
+        t.server
+            .fail_always(Op::Connect, Failure::Disconnect);
+        t.server
+            .fail_always(Op::Noop, Failure::Disconnect);
+        let (_, page) = t
+            .engine
+            .search(
+                &t.account,
+                "INBOX",
+                &SearchCriteria {
+                    body: Some("saturday".into()),
+                    ..Default::default()
+                },
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(uids(&page), vec![3]);
+        assert_eq!(
+            page.partial,
+            Some(crate::messages::Partial { searched: 1, of: 3 })
+        );
+        assert!(
+            page.stale
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn gmail_and_raw_criteria_go_to_the_server() {
+        let t = setup();
+        t.server
+            .clear_calls();
+        t.engine
+            .search(
+                &t.account,
+                "INBOX",
+                &SearchCriteria {
+                    raw: Some("ALL".into()),
+                    ..Default::default()
+                },
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            t.server
+                .count(Op::FetchFlags),
+            0,
+            "no sync for a server-only search"
+        );
+        assert_eq!(
+            t.server
+                .count(Op::Search),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn without_a_cache_nothing_changes() {
+        let server = FakeServer::new();
+        server.add_message("INBOX", rfc822("A <a@example.com>", "Hi", "x"));
+        let a = account();
+        let e = Engine::with_connector(
+            Config {
+                accounts: vec![a.clone()],
+                ..Default::default()
+            },
+            server.connector(),
+        );
+        assert!(
+            e.cache_handle()
+                .is_none()
+        );
+        let page = e
+            .list_messages(&a, "INBOX", false, 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(uids(&page), vec![1]);
+        assert!(
+            e.ensure_synced(&a, "INBOX", false)
+                .await
+                .is_err()
+        );
+    }
+}

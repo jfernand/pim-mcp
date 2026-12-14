@@ -30,6 +30,7 @@
 
 pub mod accounts;
 pub mod cache;
+pub mod cached;
 pub mod compose;
 pub mod config;
 mod engine;

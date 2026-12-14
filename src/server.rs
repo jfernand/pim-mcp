@@ -504,6 +504,24 @@ fn summary_json(s: &MessageSummary) -> Value {
     v
 }
 
+/// Say when a page came from the cache without the server, or covers only part of a mailbox.
+fn cache_notes(v: &mut Value, page: &MessagePage) {
+    if let Some(why) = &page.stale {
+        v["stale"] = json!(format!(
+            "the server could not be reached ({why}); these results are from the local cache \
+             as of its last sync"
+        ));
+    }
+    if let Some(p) = page.partial {
+        v["partial"] = json!({
+            "searched": p.searched,
+            "of": p.of,
+            "note": "body text is only cached for messages already read; the server could not be \
+                     reached to search the rest",
+        });
+    }
+}
+
 fn page_json(page: &MessagePage) -> Vec<Value> {
     page.messages
         .iter()
@@ -914,13 +932,15 @@ impl EmailServer {
             .list_messages(&account, &a.mailbox, a.unread_only, a.offset, a.limit)
             .await
             .map_err(fail)?;
-        done(json!({
+        let mut v = json!({
             "account": account.id,
             "mailbox": a.mailbox,
             "total_matching": page.total,
             "offset": a.offset,
             "messages": page_json(&page),
-        }))
+        });
+        cache_notes(&mut v, &page);
+        done(v)
     }
 
     #[tool(
@@ -951,13 +971,15 @@ impl EmailServer {
             .search(&account, &a.mailbox, &criteria, a.limit)
             .await
             .map_err(fail)?;
-        done(json!({
+        let mut v = json!({
             "account": account.id,
             "mailbox": a.mailbox,
             "query": query,
             "total_matching": page.total,
             "messages": page_json(&page),
-        }))
+        });
+        cache_notes(&mut v, &page);
+        done(v)
     }
 
     #[tool(

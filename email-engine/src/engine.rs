@@ -5,6 +5,7 @@ use anyhow::{Result, bail};
 use tokio::sync::{Mutex, RwLock};
 use tokio::time::timeout;
 
+use crate::cached::CacheHandle;
 use crate::config::{Account, AuthMethod, Config, GoogleOauthClient, SecretStore};
 use crate::error::SetupNeeded;
 use crate::imap::{self, Credential, Pool};
@@ -40,6 +41,7 @@ pub struct Engine<C: Connector = ImapConnector> {
     connector: C,
     tokens: Mutex<HashMap<String, AccessToken>>,
     pub(crate) logins: Mutex<HashMap<String, LoginState>>,
+    cache: Option<CacheHandle>,
 }
 
 impl Default for Engine {
@@ -69,7 +71,20 @@ impl<C: Connector> Engine<C> {
             connector,
             tokens: Mutex::default(),
             logins: Mutex::default(),
+            cache: None,
         }
+    }
+
+    /// Read through `cache` (see [`crate::cached`]).
+    pub fn with_cache(mut self, cache: CacheHandle) -> Self {
+        self.cache = Some(cache);
+        self
+    }
+
+    /// The cache reads go through, if any.
+    pub fn cache_handle(&self) -> Option<&CacheHandle> {
+        self.cache
+            .as_ref()
     }
 
     /// The connector sessions are opened with.
