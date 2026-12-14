@@ -1,8 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
+use async_imap::imap_proto::{Response, Status};
 use async_imap::types::{Fetch, Flag, NameAttribute};
 use futures::TryStreamExt;
 use tokio::net::TcpStream;
@@ -12,6 +13,7 @@ use tokio_rustls::client::TlsStream;
 use tokio_rustls::rustls::pki_types::ServerName;
 
 use crate::config::Account;
+use crate::envelope;
 use crate::oauth::xoauth2_string;
 
 pub type Session = async_imap::Session<TlsStream<TcpStream>>;
@@ -221,13 +223,7 @@ pub async fn find_special(s: &mut Session, kind: SpecialUse) -> Result<String> {
 
 // ---------- messages ----------
 
-pub struct Summary {
-    pub uid: u32,
-    pub flags: Vec<String>,
-    pub size: Option<u32>,
-    pub internal_date: Option<String>,
-    pub headers: Vec<u8>,
-}
+pub use crate::envelope::Summary;
 
 pub fn flag_name(f: &Flag) -> String {
     match f {
@@ -242,40 +238,61 @@ pub fn flag_name(f: &Flag) -> String {
     }
 }
 
-const SUMMARY_QUERY: &str = "(UID FLAGS RFC822.SIZE INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE MESSAGE-ID)])";
-
-fn to_summary(f: &Fetch) -> Option<Summary> {
-    Some(Summary {
-        uid: f.uid?,
-        flags: f
-            .flags()
-            .map(|fl| flag_name(&fl))
-            .collect(),
-        size: f.size,
-        internal_date: f
-            .internal_date()
-            .map(|d| d.to_rfc3339()),
-        headers: f
-            .header()
-            .unwrap_or_default()
-            .to_vec(),
-    })
-}
-
 /// Fetch summaries for the given UIDs, newest (highest UID) first.
+///
+/// Asks for the Gmail ids and labels where the server has X-GM-EXT-1, and for MODSEQ where it
+/// has CONDSTORE. The responses are read raw, because async-imap's `Fetch` has no accessor for
+/// X-GM-THRID, and parsed by [`crate::envelope::parse_fetch`].
 pub async fn fetch_summaries(s: &mut Session, uids: &[u32]) -> Result<Vec<Summary>> {
     if uids.is_empty() {
         return Ok(vec![]);
     }
-    let fetches: Vec<Fetch> = s
-        .uid_fetch(uid_set(uids), SUMMARY_QUERY)
-        .await?
-        .try_collect()
+    let caps = s
+        .capabilities()
         .await?;
-    let mut out: Vec<_> = fetches
+    let query = envelope::summary_query(caps.has_str("X-GM-EXT-1"), caps.has_str("CONDSTORE"));
+    let tag = s
+        .run_command(format!("UID FETCH {} {query}", uid_set(uids)))
+        .await?;
+    let mut wanted: HashSet<u32> = uids
         .iter()
-        .filter_map(to_summary)
+        .copied()
         .collect();
+    let mut out = Vec::new();
+    loop {
+        let resp = s
+            .read_response()
+            .await?
+            .ok_or_else(|| anyhow!("the server closed the connection during UID FETCH"))?;
+        match resp.parsed() {
+            Response::Fetch(_, attrs) if envelope::is_summary(attrs) => {
+                // Skip what can't be identified, wasn't asked for, or came twice.
+                if let Ok(summary) = envelope::parse_fetch(attrs)
+                    && wanted.remove(&summary.uid)
+                {
+                    out.push(summary);
+                }
+            }
+            Response::Done {
+                tag: done,
+                status,
+                outcome,
+            } if *done == tag => {
+                if *status != Status::Ok {
+                    bail!(
+                        "UID FETCH failed: {}",
+                        outcome
+                            .information
+                            .as_deref()
+                            .unwrap_or("no reason given")
+                    );
+                }
+                break;
+            }
+            // Unsolicited responses (EXISTS, flag updates of other messages) are not ours.
+            _ => {}
+        }
+    }
     out.sort_by_key(|s| std::cmp::Reverse(s.uid));
     Ok(out)
 }

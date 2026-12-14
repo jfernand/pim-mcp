@@ -27,6 +27,7 @@ pub mod accounts;
 pub mod compose;
 pub mod config;
 mod engine;
+pub mod envelope;
 pub mod error;
 pub mod imap;
 pub mod mailboxes;
