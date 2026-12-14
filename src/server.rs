@@ -463,7 +463,7 @@ fn remove_guidance(a: &Account) -> String {
 }
 
 fn summary_json(s: &MessageSummary) -> Value {
-    json!({
+    let mut v = json!({
         "uid": s.uid,
         "from": s.from,
         "to": s.to,
@@ -473,7 +473,35 @@ fn summary_json(s: &MessageSummary) -> Value {
         "flagged": s.flagged,
         "flags": s.flags,
         "size": s.size,
-    })
+        "attachments": s.attachments,
+    });
+    if !s
+        .cc
+        .is_empty()
+    {
+        v["cc"] = json!(s.cc);
+    }
+    if let Some(id) = &s.message_id {
+        v["message_id"] = json!(id);
+    }
+    // Gmail ids exceed 2^53, so they go out as strings to survive JSON number parsing.
+    if let Some(g) = &s.gmail {
+        v["gmail_msgid"] = json!(
+            g.msg_id
+                .to_string()
+        );
+        v["gmail_thrid"] = json!(
+            g.thread_id
+                .to_string()
+        );
+    }
+    if !s
+        .gmail_labels
+        .is_empty()
+    {
+        v["gmail_labels"] = json!(s.gmail_labels);
+    }
+    v
 }
 
 fn page_json(page: &MessagePage) -> Vec<Value> {

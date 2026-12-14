@@ -9,21 +9,33 @@ use mail_parser::{MessageParser, MimeHeaders};
 use crate::compose::{self, Attachment};
 use crate::config::{Account, Provider};
 use crate::engine::Engine;
+use crate::envelope::{Addr, GmailIds};
 use crate::imap;
 
 /// One line of a message listing.
 #[derive(Debug, Clone)]
 pub struct MessageSummary {
     pub uid: u32,
+    /// `"Name" <email>` (decoded name, lower-cased email), or the bare email.
     pub from: Vec<String>,
     pub to: Vec<String>,
+    pub cc: Vec<String>,
+    /// RFC 2047-decoded.
     pub subject: String,
-    /// The Date header as RFC 3339, falling back to the server's arrival time.
+    /// The Date header as RFC 3339 in UTC, falling back to the server's arrival time.
     pub date: Option<String>,
     pub unread: bool,
     pub flagged: bool,
     pub flags: Vec<String>,
     pub size: Option<u32>,
+    /// Attachments, counted from the message structure.
+    pub attachments: u16,
+    /// Message-ID without angle brackets.
+    pub message_id: Option<String>,
+    /// Gmail message and thread ids (Gmail accounts only).
+    pub gmail: Option<GmailIds>,
+    /// Gmail labels (Gmail accounts only).
+    pub gmail_labels: Vec<String>,
 }
 
 /// Messages matching a listing or search, newest first.
@@ -192,41 +204,44 @@ pub fn normalize_flag(name: &str) -> Result<String> {
 }
 
 fn summarize(s: &imap::Summary) -> MessageSummary {
-    let parsed = MessageParser::default().parse(&s.headers);
-    let get = |f: fn(&mail_parser::Message) -> Vec<String>| {
-        parsed
-            .as_ref()
-            .map(f)
-            .unwrap_or_default()
+    let e = &s.envelope;
+    let shown = |list: &[Addr]| -> Vec<String> {
+        list.iter()
+            .map(Addr::to_string)
+            .collect()
     };
     MessageSummary {
         uid: s.uid,
-        from: get(|m| compose::addresses(m.from())),
-        to: get(|m| compose::addresses(m.to())),
-        subject: parsed
-            .as_ref()
-            .and_then(|m| m.subject())
-            .unwrap_or("")
-            .to_owned(),
-        date: parsed
-            .as_ref()
-            .and_then(|m| m.date())
-            .map(|d| d.to_rfc3339())
-            .or(s
-                .internal_date
-                .clone()),
+        from: shown(&e.from),
+        to: shown(&e.to),
+        cc: shown(&e.cc),
+        subject: e
+            .subject
+            .clone(),
+        date: e
+            .best_date()
+            .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
+            .map(|d| d.to_rfc3339()),
         unread: !s
             .flags
-            .iter()
-            .any(|f| f == "\\Seen"),
+            .has("\\Seen"),
         flagged: s
             .flags
-            .iter()
-            .any(|f| f == "\\Flagged"),
+            .has("\\Flagged"),
         flags: s
             .flags
+            .flags
             .clone(),
-        size: s.size,
+        size: Some(e.size),
+        attachments: e.attachments,
+        message_id: e
+            .message_id
+            .clone(),
+        gmail: e.gmail,
+        gmail_labels: s
+            .flags
+            .gmail_labels
+            .clone(),
     }
 }
 
@@ -579,6 +594,45 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn summaries_show_decoded_envelopes() {
+        let header = "From: =?ISO-8859-1?Q?Andr=E9?= <Andre@Example.COM>\r\n\
+                      Cc: c@d.e\r\n\
+                      Subject: =?UTF-8?Q?R=C3=A9union?=\r\n\
+                      Date: Mon, 7 Dec 2026 10:00:00 +0100\r\n\
+                      Message-ID: <m1@example.com>\r\n\r\n";
+        let raw = format!(
+            "* 1 FETCH (UID 7 FLAGS (\\Flagged) RFC822.SIZE 99 X-GM-MSGID 1712345678901234568 \
+             X-GM-THRID 1712345678901234567 X-GM-LABELS (\\Inbox) \
+             BODY[HEADER] {{{}}}\r\n{header})\r\n",
+            header.len()
+        );
+        let s = summarize(&crate::envelope::parse_fetch_response(raw.as_bytes()).unwrap());
+        assert_eq!(s.uid, 7);
+        assert_eq!(s.from, ["\"André\" <andre@example.com>"]);
+        assert_eq!(s.cc, ["c@d.e"]);
+        assert_eq!(s.subject, "Réunion");
+        assert_eq!(
+            s.date
+                .as_deref(),
+            Some("2026-12-07T09:00:00+00:00")
+        );
+        assert!(s.unread && s.flagged);
+        assert_eq!(s.size, Some(99));
+        assert_eq!(s.attachments, 0);
+        assert_eq!(
+            s.message_id
+                .as_deref(),
+            Some("m1@example.com")
+        );
+        assert_eq!(
+            s.gmail
+                .map(|g| g.thread_id),
+            Some(1_712_345_678_901_234_567)
+        );
+        assert_eq!(s.gmail_labels, ["\\Inbox"]);
+    }
 
     #[test]
     fn empty_criteria_match_everything() {
