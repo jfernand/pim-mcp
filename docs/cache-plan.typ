@@ -5,25 +5,26 @@
   subtitle: "Offline-first email-mcp on yabiir and a table layer",
   author: "Javier Fernández",
   contact: "jfernand@me.com",
-  date: "2026-10-22",
+  date: "2026-12-14",
   docid: "ISSS-TR-0503",
-  running: "email-mcp — Local Cache & Command Queue (design draft, rev 4)",
+  running: "email-mcp — Local Cache & Command Queue (design draft, rev 5)",
   abstract: [
     #cd[email-mcp] is an MCP server that lets an agent read, write and organize mail across
     several IMAP/SMTP accounts. Every tool currently talks to the server directly: listing a
     16,720-message iCloud INBOX is a network round trip, and every flag change, move or delete
     waits on IMAP. This report proposes a local message cache together with a durable command
     queue: mutations apply to the cache immediately and their IMAP execution is queued, retried
-    and reconciled. The two live in #key[separate yabiir stores]. yabiir itself gains only an
-    ordered keydir with range scans; everything else — tables, order-preserving keys, per-table
-    lz4 compression — lives in a new layer above it, #cd[yabiir-tables]. Instead of atomic
-    batches, correctness rests on write ordering: the queue is the source of truth and the cache
+    and reconciled. The two live in #key[separate yabiir stores]. yabiir 0.9 already has what
+    the KV layer must provide — a sorted keydir, ordered paged scans and conditional batches —
+    and gains only a keys-only scan; everything else — tables, order-preserving keys, per-table
+    lz4 compression — lives in a thin new layer above it, #cd[yabiir-tables]. Across the two
+    stores, correctness rests on write ordering: the queue is the source of truth and the cache
     is a disposable view. This is a draft for review; nothing here has been implemented.
   ],
   meta: (
     ("Status", [Draft for review — not scheduled for implementation]),
-    ("Revision", [4 (2026-10-22) — see § 1.3]),
-    ("Components", [#cd[yabiir] 0.5.0 → 0.6.0; new #cd[yabiir-tables] 0.1.0; #cd[email-mcp] 0.1.0]),
+    ("Revision", [5 (2026-12-14) — see § 1.3]),
+    ("Components", [#cd[yabiir] 0.9.x (+ keys-only scan); new #cd[yabiir-tables] 0.1.0; #cd[email-mcp] 0.1.0]),
     ("Decisions", [Review Q&A on 2026-10-21 and 2026-10-22 — see § 1.2]),
   ),
 )
@@ -54,10 +55,11 @@ if it fails for good.
   columns: (auto, 1fr),
   ("Topic", "Decision"),
   ([Layering], [Most of the work is a #key[layer above the KV store] that exposes #key[tables]: a new crate #cd[yabiir-tables] in the yabiir workspace, published separately.]),
-  ([KV changes], [Only an #key[ordered keydir] with range/prefix scans — #key[the only keydir], replacing the hash map, not an option. No on-disk format change.]),
+  ([KV changes], [yabiir 0.9 already has an ordered keydir (#cd[KeyOrder::Sorted], an option per open rather than the only keydir), #cd[scan_page] with direction and limit, and conditional batches. The cache and queue open with #cd[Sorted]. The only addition is a #key[keys-only scan] (#cd[scan_keys] / #cd[scan_keys_page]) so prefix deletes do not read values. No on-disk format change.]),
+  ([Table layer basis], [#cd[yabiir-tables] is a #key[thin layer on yabiir core], #key[not] on #cd[yabiir-sql]: SQL has no ORDER BY / LIMIT (a newest-20 listing would decode a whole mailbox), single text primary keys only, no byte values, and is unpublished and changing with the book. Its order-preserving key encoding (#cd[yabiir-sql/src/key.rs]) is the starting point for ours.]),
   ([Value formats], [#key[JSON] (+ lz4) for envelopes and other cache records, #key[postcard] for the frequently rewritten #cd[flags]\; raw for bodies.]),
   ([Stores], [Cache and queue are #key[two directories, two yabiir instances].]),
-  ([Atomicity], [#key[No KV batches.] Write ordering instead: the queue is the source of truth, the cache is rebuildable (§ 4.1).]),
+  ([Atomicity], [#key[Across stores: write ordering] — the queue is the source of truth, the cache is rebuildable (§ 4.1). #key[Within the cache], yabiir 0.9's #cd[write_batch] makes multi-key changes atomic where convenient (removing a message's four records; expunge deletes plus the checkpoint).]),
   ([Compression], [lz4 (#cd[lz4_flex]) chosen #key[per table] in the table layer.]),
   ([Processes], [#key[One email-mcp at a time]. A shared daemon is the near-term follow-up (§ 7).]),
   ([Queue UX], [Apply locally, enqueue, #key[wait up to ~5 s], then report #cd[done], #cd[failed] or #cd[queued].]),
@@ -76,16 +78,17 @@ if it fails for good.
   ([2], [2026-10-22], [Two stores (cache, queue). New #cd[yabiir-tables] crate with tables, key encoding and per-table codecs. yabiir keeps only the ordered keydir. Batches dropped in favour of write ordering; compression moved to the table layer. Tables identified in keys by numeric ids from the catalog.]),
   ([3], [2026-10-22], [#cd[messages] split into #cd[envelopes] (immutable, parsed and decoded fields) and #cd[flags] (mutable); the summary fetch grows to cover them. Bodies stay raw, with an optional derived #cd[text] table and an optional body-cache size cap. Note that secondary indexes may be needed later.]),
   ([4], [2026-10-22], [#cd[done] means confirmed by the server and verified by read-back. Worker gains per-command timeouts, a verify step, and verify-before-retry when an outcome is unknown. The ordered keydir becomes yabiir's only keydir. JSON for envelopes, postcard for flags confirmed. Freshness fixed at 60 s for all mailboxes; body-cache cap deferred. #cd[text] table in v1, with the local / server / partial rule for body search. Phasing expanded into numbered, testable steps.]),
+  ([5], [2026-12-14], [Rebased on yabiir 0.9.1, which already ships Phase 1 in another form: #cd[KeyOrder::Sorted] as an option (ahash kept), #cd[scan] / #cd[scan_page], conditional #cd[write_batch], per-key versions, shared fsyncs. Phase 1 shrinks to a keys-only scan. #cd[yabiir-tables] stays a thin layer on yabiir core, not on #cd[yabiir-sql]. Batches used within the cache store; the queue's #cd[InFlight] transition may use a version-conditioned write. Lock fallback named (#cd[Error::AlreadyLocked]).]),
 )
 
 == What exists today
 
 #spec(
-  ("yabiir API", [Synchronous #cd[Bitcask] trait (#cd[src/api.rs]): #cd[open / get / put / delete / list_keys / fold / merge / sync / close]\; #cd[Engine] in #cd[src/engine.rs]]),
-  ("yabiir limits", [One writer per directory (#cd[lock.rs]); keydir is an ahash #cd[HashMap], so no ordering]),
-  ("Workspace", [yabiir is the root package; #cd[xtask] is the only other member]),
+  ("yabiir 0.9.1 API", [Synchronous #cd[Bitcask] trait (#cd[crates/yabiir/src/api.rs]); on #cd[Engine]: #cd[get] / #cd[get_versioned], #cd[put] / #cd[delete], #cd[scan(start, end)], #cd[scan_page(start, end, Direction, limit)], #cd[count], #cd[write_batch(Vec<Op>)] with #cd[Cond::{Absent, Exists, Version}]]),
+  ("yabiir limits", [One writer per directory (#cd[flock], #cd[Error::AlreadyLocked])\; keydir is hashed by default, ordered with #cd[KeyOrder::Sorted] (scans on a hashed store fail with #cd[Error::Unordered])\; no keys-only scan\; a read-only handle is a snapshot that a merge can invalidate]),
+  ("Workspace", [Virtual workspace: #cd[crates/yabiir], #cd[yabiir-sql], #cd[yabiir-cli] and test/bench crates, plus #cd[xtask]]),
   ("async-imap 0.12", [#cd[select_condstore], #cd[Mailbox.highest_modseq], #cd[Fetch.modseq], #cd[idle()] — but no QRESYNC / VANISHED]),
-  ("email-mcp", [IMAP ops in #cd[src/imap.rs], sessions in #cd[App::with_session] (#cd[src/app.rs]), tools in #cd[src/server.rs]]),
+  ("email-mcp", [Split into the #cd[email-engine] library (IMAP in #cd[email-engine/src/imap.rs], sessions in #cd[Engine], typed operations, no MCP dependency) and the #cd[email-mcp] front end (tools in #cd[src/server.rs])]),
 )
 
 #codepanel(title: "Layers")[
@@ -94,61 +97,56 @@ email-mcp      cache store (~/.cache)        queue store (~/.local/share)
                      │                              │
 yabiir-tables   Db ─ Table<K,V> ─ Key encoding ─ ValueCodec (json/postcard/raw, lz4)
                      │                              │
-yabiir 0.6      Engine, ordered keydir, scan()      (one instance per directory)
+yabiir 0.9      Engine (Sorted), scan_page, batches (one instance per directory)
 ```
 ]
 
-= yabiir 0.6.0: ordered keydir <sec-yabiir>
+= yabiir 0.9: what the cache uses <sec-yabiir>
 
 The cache needs "the newest 20 messages in INBOX" and the queue needs "the oldest pending
-command" — both ordered range reads. With a hash keydir the only option is #cd[list_keys] plus a
-sort over every key in the store. This is the one change that has to live in the KV layer, because
-only the keydir knows where keys are.
+command" — both ordered range reads. Revision 4 planned an ordered keydir as yabiir 0.6.0\;
+yabiir has since reached 0.9.1 and ships it, in a slightly different form:
 
-#codepanel(title: "Proposed API")[
+#codepanel(title: "Existing API (yabiir 0.9.1)")[
 ```rust
-pub struct Scan {
-    pub start: Bound<Vec<u8>>,
-    pub end: Bound<Vec<u8>>,
-    pub reverse: bool,
-    pub limit: Option<usize>,
-}
-impl Scan { pub fn prefix(p: &[u8]) -> Self; }
+pub enum KeyOrder { Hashed /* default */, Sorted }    // Options::key_order
+pub enum Direction { Forward, Reverse }
 
 impl Engine {
-    pub fn scan(&self, s: Scan) -> Result<Vec<(Vec<u8>, Vec<u8>)>>;
-    pub fn scan_keys(&self, s: Scan) -> Result<Vec<Vec<u8>>>;
+    pub fn scan(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<Vec<(Vec<u8>, Vec<u8>)>>;
+    pub fn scan_page(&self, start, end, dir: Direction, limit: usize) -> Result<…>;
+    pub fn count(&self, start, end) -> Result<usize>;
+    pub fn write_batch(&self, ops: Vec<Op>) -> Result<…>;   // Cond::{Absent, Exists, Version}
+    pub fn get_versioned(&self, key: &[u8]) -> Result<Option<(Vec<u8>, u64)>>;
 }
 ```
 ]
 
-- #key[Ordered is the only keydir.] The ahash #cd[HashMap] in #cd[src/keydir.rs] is replaced
-  by a #cd[BTreeMap]\; there is no #cd[KeyOrder] option and no #cd[Hashed] mode, so #cd[scan] is
-  always available and #cd[ahash] leaves the dependency list. #cd[list_keys] and #cd[fold] now
-  return keys in order as a side effect.
-- The range is snapshotted under the read lock with no I/O — the existing "never hold a lock
-  across disk I/O" rule — and values are read afterwards.
-- #key[No on-disk format change.] Recovery, hint files and merge are untouched; only the
-  in-memory index differs, so every existing store reopens unchanged.
+- #key[Sorted is an option, not the only keydir.] Both stores open with #cd[KeyOrder::Sorted]\;
+  a scan on a hashed store returns #cd[Error::Unordered]. The benchmarks rev 4 asked for
+  (#cd[benches/keydir_order.rs], #cd[bench-history/]) exist.
+- The range is pinned under the read lock with no I/O, and values are read afterwards\; a
+  reverse page reads only the values it returns. The proptest model checks scans and pages.
+- #key[No on-disk format change] — as planned.
 
-#callout(kind: "trap", "The cost to measure")[
-  A #cd[BTreeMap] is typically slower than ahash for point #cd[get] / #cd[insert] (log n compares
-  of whole keys instead of one hash) and rebuilding it at open is slower too. Before switching,
-  #cd[benches/keydir.rs] records #cd[get] / #cd[insert] / open-time rebuild for the old hash
-  keydir and the new ordered one, so the regression is known and stated in the 0.6.0 changelog.
+#codepanel(title: "The one addition")[
+```rust
+impl Engine {
+    pub fn scan_keys(&self, start, end) -> Result<Vec<Vec<u8>>>;
+    pub fn scan_keys_page(&self, start, end, dir: Direction, limit: usize) -> Result<Vec<Vec<u8>>>;
+}
+```
 ]
 
-#callout(kind: "info", "Side benefit")[
-  A #cd[BTreeMap] keydir is exactly the deterministic keydir ROADMAP § 1 asks for before
-  deterministic simulation testing. The proptest model in #cd[tests/model.rs] gains scans checked
-  against a reference #cd[BTreeMap].
-]
+#cd[delete_prefix] and #cd[clear] need the keys of a range but not the values: without a
+keys-only scan, dropping a mailbox's cached bodies would read every body first. Keys come from
+the pinned keydir range, so this is cheap. The deletes then go through #cd[write_batch].
 
-Release: bump to #cd[0.6.0], update README and ROADMAP, publish.
+Release: a 0.9.x minor version with #cd[scan_keys], model-tested, changelog entry.
 
 = yabiir-tables 0.1.0 <sec-tables>
 
-A new workspace member beside #cd[xtask], depending on #cd[yabiir = "0.6"] and published on its
+A new workspace member (#cd[crates/yabiir-tables]), depending on #cd[yabiir = "0.9"] and published on its
 own. It is synchronous like yabiir; async callers wrap it in #cd[spawn_blocking].
 
 == Db and tables
@@ -253,13 +251,18 @@ pub enum Compress { None, Lz4 { min_size: usize } }
   queue. This replaces cross-store atomic batches.
 ]
 
+Within one store, yabiir 0.9's #cd[write_batch] is available and used where it simplifies
+reasoning: removing a message's envelope, flags, body and text is one batch, and an expunge pass
+can write its deletes together with the #cd[MailboxState] checkpoint. Correctness does not depend
+on it — every write is still idempotent and the checkpoint still goes last.
+
 #dtable(
   columns: (auto, 1fr),
   ("Path", "Ordering, and what a crash leaves"),
   ([Enqueue], [(1) Put the #cd[Command] in the queue and fsync — #hot[the commit point]. (2) Apply its local effect to the cache. A crash between the two is repaired at startup, when the cache replays every pending command.]),
   ([Sync], [Write fetched messages, flag changes and expunge deletions; replay pending commands for the mailbox; write #cd[MailboxState] #key[last]. #cd[MailboxState] (uidnext, highestmodseq, last_sync) is the checkpoint: after a crash mid-sync, the old checkpoint makes the next sync redo the work, and every write is an idempotent put or delete.]),
   ([UIDVALIDITY change], [Message keys include uidvalidity, so old entries become unreachable the moment the new #cd[MailboxState] is written; they are cleared afterwards with #cd[delete_prefix]. Commands queued against the old value become #cd[Failed].]),
-  ([Worker], [(1) Mark the command #cd[InFlight] (fsync). (2) Execute over IMAP. (3) Verify by reading back. (4) Delete it. A crash after (2) leaves the outcome unknown; the command is verified first and re-run only if needed: #key[at-least-once] (§ 5.3).]),
+  ([Worker], [(1) Mark the command #cd[InFlight] (fsync). (2) Execute over IMAP. (3) Verify by reading back. (4) Delete it. The #cd[InFlight] transition is a #cd[Cond::Version] write, so a stale worker cannot overwrite a newer state. A crash after (2) leaves the outcome unknown; the command is verified first and re-run only if needed: #key[at-least-once] (§ 5.3).]),
   ([Corruption or #cd[SchemaMismatch]], [Delete the cache directory, replay the queue, sync on demand. The queue is never wiped.]),
 )
 
@@ -534,8 +537,9 @@ trash or delete, per account — both are now queued.
   wrappers over #cd[yabiir-tables] via #cd[spawn_blocking]. #cd[None] means today's direct-IMAP
   path, kept as the fallback.
 - New #cd[[cache]] config section: #cd[enabled = true], #cd[freshness_secs = 60].
-- If either store is locked by another process, log a warning and run uncached and unqueued. The
-  single-instance assumption holds until the daemon exists.
+- If either store is locked by another process (#cd[Error::AlreadyLocked]), log a warning and run
+  uncached and unqueued. Do #key[not] fall back to a read-only handle: it is a snapshot that the
+  owner's merge can invalidate. The single-instance assumption holds until the daemon exists.
 - #cd[remove_account] deletes the account's commands from the queue #key[first], then
   #cd[delete_prefix(prefix!(acct))] on every cache table.
 - Each store runs #cd[merge()] independently, hourly, in #cd[spawn_blocking].
@@ -558,7 +562,7 @@ with injected failures and simulated crashes.
 #dtable(
   columns: (auto, 1fr),
   ("Where", "What"),
-  ([yabiir], [Proptest model with scans; keydir benches, old hash vs new ordered, for the changelog.]),
+  ([yabiir], [Proptest model extended to #cd[scan_keys] / #cd[scan_keys_page] (scans and keydir benches already exist).]),
   ([email-mcp verification], [Against the fake server: an #cd[OK] that silently drops the change is retried, never reported #cd[done]\; a timeout followed by a change that did apply is confirmed without being re-sent; no duplicate Copy or Append.]),
   ([yabiir-tables], [Key-order property tests; table isolation; codec round-trips; schema mismatch.]),
   ([email-mcp crash ordering], [Kill between queue put and cache apply → replay on reopen repairs the cache. Kill mid-sync → next sync converges. Kill after the IMAP call, before dequeue → no duplicate Copy.]),
@@ -571,22 +575,21 @@ with injected failures and simulated crashes.
 == Phasing
 
 Each step can be built and tested on its own and depends only on earlier steps. Steps 2.1,
-2.2, 3.1, 3.2 and 3.3 do not need the new yabiir and can start at once; 3.2 also improves
-today's uncached tools.
+2.2, 3.1 and 3.2 do not need the new yabiir and can start at once; 3.2 also improves today's
+uncached tools.
 
 #callout(kind: "info", "Critical path")[
-  1.1–1.4 → 2.3–2.5 → 3.3 → Phase 4 → Phase 5.
+  1.1 → 2.3–2.5 → 3.3 → Phase 4 → Phase 5.
 ]
 
-#key[Phase 1 — yabiir 0.6.0 (ordered keydir)]
+#key[Phase 1 — yabiir 0.9.x (keys-only scan)]
+
+Rev 4's steps 1.1–1.4 (benchmarks, ordered keydir, scans, release) are done in yabiir 0.6–0.9.1.
 
 #dtable(
   columns: (auto, 1fr),
   ("Step", "Work and exit criterion"),
-  ([1.1], [Baseline benchmarks of #cd[get], #cd[insert] and the keydir rebuild at open on the current hash map, before changing anything.]),
-  ([1.2], [Replace the keydir with a #cd[BTreeMap] and drop #cd[ahash]. All existing tests pass\; benchmarks re-run and the slowdown written into the changelog.]),
-  ([1.3], [#cd[scan] / #cd[scan_keys] with bounds, reverse, limit and a prefix helper, on #cd[Engine] and the #cd[Bitcask] trait. Range captured under the read lock without I/O. Proptest model checks every scan against a reference #cd[BTreeMap].]),
-  ([1.4], [README and ROADMAP updated\; publish 0.6.0.]),
+  ([1.1], [#cd[scan_keys] / #cd[scan_keys_page] on #cd[Engine], reading no values. Proptest model checks them against the reference #cd[BTreeMap]\; release a 0.9.x.]),
 )
 
 #key[Phase 2 — yabiir-tables 0.1.0]
@@ -596,8 +599,8 @@ today's uncached tools.
   ("Step", "Work and exit criterion"),
   ([2.1], [Crate skeleton and the #cd[Key] encoding: integers, escaped strings and byte strings, tuples, #cd[KeyPrefix] and #cd[prefix!]. Property tests: encoded order equals logical order, decoding round-trips. Pure code — can run alongside Phase 1.]),
   ([2.2], [Value codecs: header byte, JSON / postcard / raw, lz4 above a minimum size. Tests for round-trips, incompressible values, and corrupt input returning an error, not a panic.]),
-  ([2.3], [#cd[Db] and the catalog: open, #cd[u16] table ids never reused, #cd[SchemaMismatch], #cd[drop_table].]),
-  ([2.4], [The #cd[Table] API: #cd[get], #cd[put], #cd[delete], #cd[range] / #cd[prefix] with #cd[.reverse()] and #cd[.limit()], #cd[delete_prefix], #cd[clear]. Table-isolation tests.]),
+  ([2.3], [#cd[Db] over an #cd[Engine] opened with #cd[KeyOrder::Sorted], and table ids: either the catalog (#cd[u16] ids never reused, #cd[drop_table]) or fixed #cd[const] ids with one schema-version record per store, since every table is defined in code — decide here. #cd[SchemaMismatch] either way.]),
+  ([2.4], [The #cd[Table] API over #cd[scan_page] / #cd[scan_keys_page] / #cd[write_batch]: #cd[get], #cd[put], #cd[delete], #cd[range] / #cd[prefix] with #cd[.reverse()] and #cd[.limit()], #cd[delete_prefix], #cd[clear]. Table-isolation tests.]),
   ([2.5], [Inspection CLI (#cd[tables], #cd[dump TABLE])\; publish 0.1.0.]),
 )
 
@@ -608,7 +611,7 @@ today's uncached tools.
   ("Step", "Work and exit criterion"),
   ([3.1], [#cd[MailServer] trait over the #cd[imap.rs] operations sync and the worker need\; real implementation plus an in-memory fake that can inject failures.]),
   ([3.2], [Expanded summary fetch parsed into #cd[Envelope] and #cd[FlagState]: decoded subjects, parsed addresses, attachment count, Gmail ids. Parsing tests.]),
-  ([3.3], [#cd[CacheDb] / #cd[QueueDb] on #cd[spawn_blocking]: directories and 0700/0600 permissions, table definitions, #cd[[cache]] config, #cd[App] fields, uncached fallback when another process holds the lock.]),
+  ([3.3], [#cd[CacheDb] / #cd[QueueDb] on #cd[spawn_blocking]: directories and 0700/0600 permissions, table definitions, #cd[[cache]] config, #cd[App] fields, uncached fallback on #cd[Error::AlreadyLocked].]),
 )
 
 #key[Phase 4 — read cache (ships as email-mcp 0.2.0)]
@@ -660,5 +663,6 @@ today's uncached tools.
 - Transactions in #cd[yabiir-tables], if a use ever needs real atomicity.
 
 #callout(kind: "ok", "Review status")[
-  All questions raised in review rounds 1–4 are settled; none are open.
+  All questions raised in review rounds 1–4 are settled. Revision 5 opens one: catalog-assigned
+  or fixed table ids (step 2.3).
 ]
