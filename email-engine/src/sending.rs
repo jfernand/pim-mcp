@@ -7,6 +7,7 @@ use crate::compose::{self, Compose};
 use crate::config::Account;
 use crate::engine::Engine;
 use crate::imap::{self, SpecialUse};
+use crate::mail_server::{Connector, FlagOp, MailServer};
 use crate::smtp;
 
 /// What happened besides the send itself.
@@ -16,7 +17,7 @@ pub struct SendReport {
     pub notes: Vec<String>,
 }
 
-impl Engine {
+impl<C: Connector> Engine<C> {
     /// Send over SMTP, file a copy in Sent if the account's `save_sent` is on, and mark
     /// `answered` (mailbox, UID) as answered. Failing to file the copy does not fail the send.
     pub async fn send(
@@ -46,7 +47,7 @@ impl Engine {
             let r = self
                 .with_session(account, None, async |s| {
                     let sent = imap::find_special(s, SpecialUse::Sent).await?;
-                    s.append(&sent, Some("(\\Seen)"), None, &raw)
+                    s.append(&sent, &["\\Seen".into()], &raw)
                         .await?;
                     Ok(sent)
                 })
@@ -61,7 +62,8 @@ impl Engine {
         if let Some((mailbox, uid)) = answered {
             let _ = self
                 .with_session(account, Some(mailbox), async |s| {
-                    imap::store_flags(s, &[uid], "+", &["\\Answered".into()]).await
+                    s.store_flags(&[uid], FlagOp::Add, &["\\Answered".into()])
+                        .await
                 })
                 .await;
         }
@@ -78,12 +80,13 @@ impl Engine {
         let raw = compose::build(account, c, true)?.formatted();
         self.with_session(account, None, async |s| {
             let drafts = imap::find_special(s, SpecialUse::Drafts).await?;
-            s.append(&drafts, Some("(\\Draft \\Seen)"), None, &raw)
+            s.append(&drafts, &["\\Draft".into(), "\\Seen".into()], &raw)
                 .await?;
             if let Some(old) = replace_uid {
-                s.select(&drafts)
+                s.select(&drafts, false)
                     .await?;
-                imap::store_flags(s, &[old], "+", &["\\Deleted".into()]).await?;
+                s.store_flags(&[old], FlagOp::Add, &["\\Deleted".into()])
+                    .await?;
                 imap::expunge_uids(s, &[old]).await?;
             }
             Ok(drafts)
@@ -154,7 +157,8 @@ impl Engine {
             .await?;
         let removed = self
             .with_session(account, Some(&drafts), async |s| {
-                imap::store_flags(s, &[uid], "+", &["\\Deleted".into()]).await?;
+                s.store_flags(&[uid], FlagOp::Add, &["\\Deleted".into()])
+                    .await?;
                 imap::expunge_uids(s, &[uid]).await
             })
             .await

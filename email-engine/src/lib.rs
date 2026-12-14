@@ -8,6 +8,11 @@
 //!
 //! All connections use Mozilla's root store minus the eMudhra/emSign roots ([`tls`]).
 //!
+//! IMAP sessions are reached through the [`mail_server::MailServer`] trait. Tests (and, with
+//! the `test-util` feature, other crates) can run an engine against the in-memory `fake`
+//! server instead, with [`Engine::with_connector`], and inject dropped connections, stalls and
+//! `NO` responses.
+//!
 //! ```no_run
 //! use email_engine::{Engine, tls};
 //!
@@ -27,9 +32,14 @@ pub mod accounts;
 pub mod compose;
 pub mod config;
 mod engine;
+#[cfg(test)]
+mod engine_tests;
 pub mod envelope;
 pub mod error;
+#[cfg(any(test, feature = "test-util"))]
+pub mod fake;
 pub mod imap;
+pub mod mail_server;
 pub mod mailboxes;
 pub mod messages;
 pub mod oauth;
