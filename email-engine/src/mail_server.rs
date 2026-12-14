@@ -50,26 +50,35 @@ pub enum Refusal {
 }
 
 /// A server's `NO` or `BAD` answer, as an error. Worded like async-imap's (`no response: …`,
-/// `bad response: …`). Implementations other than the real session (the fake) return it, so
-/// [`refusal`] can tell a refusal from a transport failure without matching on text.
+/// `bad response: …`). Implementations other than async-imap's own commands (the fake, the raw
+/// commands in [`imap`]) return it, so [`refusal`] can tell a refusal from a transport failure
+/// without matching on text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refused {
     pub kind: Refusal,
     pub text: String,
+    /// The response code (`TRYCREATE`, `UNAVAILABLE`, …), upper-case, if the answer had one.
+    pub code: Option<String>,
 }
 
 impl Refused {
+    /// A `NO`; its response code is read from a leading `[CODE]` in `text`.
     pub fn no(text: impl std::fmt::Display) -> Self {
+        let text = text.to_string();
         Refused {
             kind: Refusal::No,
-            text: text.to_string(),
+            code: response_code(&text),
+            text,
         }
     }
 
+    /// A `BAD`; its response code is read from a leading `[CODE]` in `text`.
     pub fn bad(text: impl std::fmt::Display) -> Self {
+        let text = text.to_string();
         Refused {
             kind: Refusal::Bad,
-            text: text.to_string(),
+            code: response_code(&text),
+            text,
         }
     }
 }
@@ -85,6 +94,23 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
+/// The response code of a refusal's text, upper-case: a bracketed atom (`[UNAVAILABLE] …`,
+/// RFC 5530), or — in async-imap's wording of the codes its parser knows — the name after
+/// `code: Some(` (`code: Some(TryCreate), info: …` → `TRYCREATE`).
+pub fn response_code(text: &str) -> Option<String> {
+    let atom = |s: &str| -> Option<String> {
+        let end = s
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '.'))
+            .unwrap_or(s.len());
+        (end > 0).then(|| s[..end].to_ascii_uppercase())
+    };
+    if let Some(i) = text.find("code: Some(") {
+        return atom(&text[i + "code: Some(".len()..]);
+    }
+    let i = text.find('[')?;
+    atom(&text[i + 1..])
+}
+
 /// Whether `err` is the server refusing a command (`NO` / `BAD`), as opposed to a failure to
 /// get an answer at all (I/O error, dropped connection, timeout, unparsable response).
 ///
@@ -94,23 +120,41 @@ impl std::error::Error for Refused {}
 /// help. Its `Append` (no continuation for APPEND) is ambiguous between a refusal and a dropped
 /// connection and is **not** a refusal, so a caller retries rather than giving up.
 pub fn refusal(err: &anyhow::Error) -> Option<Refusal> {
+    refused(err).map(|(kind, _)| kind)
+}
+
+/// [`refusal`], with the response code if the refusal carried one.
+pub fn refused(err: &anyhow::Error) -> Option<(Refusal, Option<String>)> {
     use async_imap::error::Error as ImapError;
     err.chain()
         .find_map(|cause| {
             if let Some(r) = cause.downcast_ref::<Refused>() {
-                return Some(Some(r.kind));
+                return Some(Some((
+                    r.kind,
+                    r.code
+                        .clone(),
+                )));
             }
             match cause.downcast_ref::<ImapError>()? {
-                ImapError::No(_) => Some(Some(Refusal::No)),
-                ImapError::Bad(_) | ImapError::Validate(_) => Some(Some(Refusal::Bad)),
+                ImapError::No(t) => Some(Some((Refusal::No, response_code(t)))),
+                ImapError::Bad(t) => Some(Some((Refusal::Bad, response_code(t)))),
+                ImapError::Validate(_) => Some(Some((Refusal::Bad, None))),
                 _ => Some(None),
             }
         })
         .flatten()
 }
 
+/// What `COPYUID` (UIDPLUS, RFC 4315) reported for a `COPY` or `MOVE`: the destination's
+/// UIDVALIDITY and, for each copied message, its source UID and its new destination UID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyUid {
+    pub uid_validity: u32,
+    pub uids: Vec<(u32, u32)>,
+}
+
 /// What SELECT reports about the mailbox it opened.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SelectedMailbox {
     /// Number of messages.
     pub exists: u32,
@@ -118,6 +162,22 @@ pub struct SelectedMailbox {
     pub uid_next: Option<u32>,
     /// Present only when selected with CONDSTORE on a server that supports it.
     pub highest_modseq: Option<u64>,
+    /// The flags the server stores permanently in this mailbox (`PERMANENTFLAGS`), `\*`
+    /// meaning any new keyword may be created. `None` if the server did not say (then every
+    /// flag is permanent, RFC 3501).
+    pub permanent_flags: Option<Vec<String>>,
+}
+
+impl SelectedMailbox {
+    /// Whether the server can store `flag` permanently here (case-insensitive).
+    pub fn can_store(&self, flag: &str) -> bool {
+        let Some(perm) = &self.permanent_flags else {
+            return true;
+        };
+        let keyword = !flag.starts_with('\\');
+        perm.iter()
+            .any(|p| p.eq_ignore_ascii_case(flag) || (keyword && p == "\\*"))
+    }
 }
 
 /// What STATUS reports for a mailbox.
@@ -194,6 +254,15 @@ pub trait MailServer: Send + 'static {
         changed_since: Option<u64>,
     ) -> impl Future<Output = Result<Vec<FlagUpdate>>> + Send;
 
+    /// Flags of those of `uids` that exist (`UID FETCH {uids} (UID FLAGS)`), ascending by UID.
+    /// A UID missing from the result is not in the mailbox; an answer that cannot be parsed
+    /// is an error, never a silently missing UID. Implementations may ask for the covering
+    /// range when the UID set is long, and filter.
+    fn fetch_flags_of(
+        &mut self,
+        uids: &[u32],
+    ) -> impl Future<Output = Result<Vec<FlagUpdate>>> + Send;
+
     /// UID STORE flags. Does nothing if `uids` or `flags` is empty.
     fn store_flags(
         &mut self,
@@ -213,6 +282,21 @@ pub trait MailServer: Send + 'static {
 
     /// UID COPY to mailbox `to`.
     fn copy_uids(&mut self, uids: &[u32], to: &str) -> impl Future<Output = Result<()>> + Send;
+
+    /// UID COPY to mailbox `to`, with the server's `COPYUID` if it sent one (UIDPLUS).
+    fn copy_uids_report(
+        &mut self,
+        uids: &[u32],
+        to: &str,
+    ) -> impl Future<Output = Result<Option<CopyUid>>> + Send;
+
+    /// UID MOVE to mailbox `to` (MOVE capability only), with the server's `COPYUID` if it
+    /// sent one (UIDPLUS).
+    fn move_uids_report(
+        &mut self,
+        uids: &[u32],
+        to: &str,
+    ) -> impl Future<Output = Result<Option<CopyUid>>> + Send;
 
     /// UID MOVE to mailbox `to`. Only on servers with the MOVE capability; see
     /// [`imap::move_messages`] for the fallback.
@@ -316,11 +400,23 @@ impl MailServer for Session {
         } else {
             async_imap::Session::select(self, mailbox).await?
         };
+        // async-imap leaves the list empty both when the server sent none and when it sent
+        // `PERMANENTFLAGS ()`: only a non-empty list is taken as the server's word.
+        let permanent_flags = (!m
+            .permanent_flags
+            .is_empty())
+        .then(|| {
+            m.permanent_flags
+                .iter()
+                .map(imap::flag_name)
+                .collect()
+        });
         Ok(SelectedMailbox {
             exists: m.exists,
             uid_validity: m.uid_validity,
             uid_next: m.uid_next,
             highest_modseq: m.highest_modseq,
+            permanent_flags,
         })
     }
 
@@ -341,26 +437,29 @@ impl MailServer for Session {
             Some(m) => format!("(UID FLAGS) (CHANGEDSINCE {m})"),
             None => "(UID FLAGS)".to_owned(),
         };
-        let fetches: Vec<async_imap::types::Fetch> = self
-            .uid_fetch("1:*", query)
-            .await?
-            .try_collect()
-            .await?;
-        let mut out: Vec<FlagUpdate> = fetches
-            .iter()
-            .filter_map(|f| {
-                Some(FlagUpdate {
-                    uid: f.uid?,
-                    flags: f
-                        .flags()
-                        .map(|fl| imap::flag_name(&fl))
-                        .collect(),
-                    modseq: f.modseq,
-                })
-            })
-            .collect();
-        out.sort_by_key(|f| f.uid);
-        Ok(out)
+        imap::fetch_flags(self, "1:*", &query, None).await
+    }
+
+    async fn fetch_flags_of(&mut self, uids: &[u32]) -> Result<Vec<FlagUpdate>> {
+        if uids.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut set = imap::uid_set(uids);
+        if set.len() > imap::MAX_UID_SET_LEN {
+            // A sparse set would make a long line: ask for the covering range and filter.
+            let (lo, hi) = (
+                uids.iter()
+                    .min()
+                    .copied()
+                    .unwrap_or(1),
+                uids.iter()
+                    .max()
+                    .copied()
+                    .unwrap_or(1),
+            );
+            set = format!("{lo}:{hi}");
+        }
+        imap::fetch_flags(self, &set, "(UID FLAGS)", Some(uids)).await
     }
 
     async fn store_flags(&mut self, uids: &[u32], op: FlagOp, flags: &[String]) -> Result<()> {
@@ -402,6 +501,14 @@ impl MailServer for Session {
         Ok(self
             .uid_mv(imap::uid_set(uids), to)
             .await?)
+    }
+
+    async fn copy_uids_report(&mut self, uids: &[u32], to: &str) -> Result<Option<CopyUid>> {
+        imap::copy_or_move(self, "COPY", uids, to).await
+    }
+
+    async fn move_uids_report(&mut self, uids: &[u32], to: &str) -> Result<Option<CopyUid>> {
+        imap::copy_or_move(self, "MOVE", uids, to).await
     }
 
     async fn expunge_selected(&mut self, uids: &[u32]) -> Result<()> {

@@ -843,7 +843,7 @@ async fn opening_a_missing_mailbox_names_it() {
         .unwrap_err();
     assert_eq!(
         err.to_string(),
-        "could not open mailbox 'Nope': no response: Mailbox doesn't exist: Nope"
+        "could not open mailbox 'Nope': no response: [NONEXISTENT] Mailbox doesn't exist: Nope"
     );
 }
 

@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Result, bail};
 
 pub use apply::{LocalEffect, apply_local, edit_flags};
-pub use command::{Command, Op, Prepared, State, Target};
+pub use command::{Command, CopiedUids, Op, Prepared, State, Target};
 pub use store::{MemQueue, QueueStore, Stored};
 
 use super::CacheTables;

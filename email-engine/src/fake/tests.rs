@@ -96,7 +96,10 @@ async fn select_failures_leave_nothing_selected() {
         .select("Nope", false)
         .await
         .unwrap_err();
-    assert_eq!(e.to_string(), "no response: Mailbox doesn't exist: Nope");
+    assert_eq!(
+        e.to_string(),
+        "no response: [NONEXISTENT] Mailbox doesn't exist: Nope"
+    );
     assert_eq!(session.selected(), None);
     assert!(
         session

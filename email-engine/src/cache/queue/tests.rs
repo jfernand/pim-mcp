@@ -134,7 +134,13 @@ fn command_json_round_trips() {
                     uid: Some(3),
                     message_id: "a@b".into(),
                     before: 1,
+                    internal_date: 1_700_000_000,
+                    size: 42,
                 }],
+                copied: Some(CopiedUids {
+                    uid_validity: 7,
+                    uids: vec![(3, 11)],
+                }),
             }),
             op,
         };

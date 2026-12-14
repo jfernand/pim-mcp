@@ -552,7 +552,7 @@ async fn a_refused_change_fails_and_the_cache_is_restored() {
     t.list("INBOX")
         .await;
     t.server
-        .fail_always(F::Move, Failure::No("mailbox is read-only".into()));
+        .fail_always(F::Move, Failure::No("[NOPERM] mailbox is read-only".into()));
     let (_, m) = t
         .engine
         .move_messages(&t.account, "INBOX", &[1], "Archive")
@@ -602,7 +602,7 @@ async fn retrying_a_failed_flag_change_reapplies_it_locally() {
     t.list("INBOX")
         .await;
     t.server
-        .fail_next(F::Store, Failure::No("no".into()));
+        .fail_next(F::Store, Failure::No("[CANNOT] no".into()));
     let (_, _, m) = t
         .engine
         .update_flags(&t.account, "INBOX", &[3], &strings(&["flagged"]), &[])

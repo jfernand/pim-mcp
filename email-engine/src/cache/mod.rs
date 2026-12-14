@@ -152,6 +152,20 @@ pub trait CacheTables: Send + Sync {
     // ---- scans ----
     /// Every cached UID of the mailbox under `uidv`, ascending.
     fn uids(&self, acct: &str, mbox: &str, uidv: u32) -> Result<Vec<u32>>;
+    /// How many cached messages of the mailbox under `uidv` lack `\Seen`. The default reads
+    /// each flags record; stores override it with one range scan.
+    fn unread_count(&self, acct: &str, mbox: &str, uidv: u32) -> Result<u32> {
+        let mut n = 0;
+        for uid in self.uids(acct, mbox, uidv)? {
+            if !self
+                .flags(acct, mbox, uidv, uid)?
+                .is_some_and(|f| f.has("\\Seen"))
+            {
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
     /// Up to `limit` messages with UID < `before` (all, if `None`), newest (highest UID)
     /// first.
     fn page(
