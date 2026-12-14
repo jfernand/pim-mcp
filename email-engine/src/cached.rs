@@ -6,7 +6,9 @@
 //! the server cannot be reached but the mailbox was synced before, the cached data is served
 //! and marked stale. Without a handle every read goes to the server, exactly as before.
 
-use std::sync::{Arc, OnceLock};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
@@ -39,6 +41,11 @@ pub struct CacheHandle {
     /// reporting it `queued` (default [`MUTATION_WAIT`]).
     pub mutation_wait: Duration,
     worker: OnceLock<WorkerHandle>,
+    /// Mailboxes changed on the server behind the cache's back (a direct mutation, a
+    /// confirmed move's destination): the next read syncs them whatever their age. Each mark
+    /// carries a generation, so a sync that started before the mark does not clear it.
+    dirty: Mutex<HashMap<(String, String), u64>>,
+    generation: AtomicU64,
 }
 
 /// A mailbox's first sync fetches only its newest this many messages, so it fits well
@@ -69,7 +76,61 @@ impl CacheHandle {
             },
             mutation_wait: MUTATION_WAIT,
             worker: OnceLock::new(),
+            dirty: Mutex::default(),
+            generation: AtomicU64::new(0),
         }
+    }
+
+    /// Mark `mbox` as changed on the server, so the next read syncs it even if its last sync
+    /// is recent. Unlike resetting the checkpoint, this neither races a sync writing its
+    /// checkpoint nor makes the mailbox look never synced.
+    pub fn mark_stale(&self, acct: &str, mbox: &str) {
+        let generation = self
+            .generation
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
+        self.dirty_map()
+            .insert(
+                (acct.to_owned(), canonical_mailbox(mbox).to_owned()),
+                generation,
+            );
+    }
+
+    /// Whether `mbox` is marked by [`mark_stale`](Self::mark_stale) and awaits a sync.
+    pub fn is_marked_stale(&self, acct: &str, mbox: &str) -> bool {
+        self.mark_of(acct, mbox)
+            .is_some()
+    }
+
+    fn dirty_map(&self) -> std::sync::MutexGuard<'_, HashMap<(String, String), u64>> {
+        self.dirty
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn mark_of(&self, acct: &str, mbox: &str) -> Option<u64> {
+        self.dirty_map()
+            .get(&(acct.to_owned(), mbox.to_owned()))
+            .copied()
+    }
+
+    /// Clear the mark of `mbox` after a sync that started when it was `seen`, unless a newer
+    /// mark was made since.
+    fn clear_mark(&self, acct: &str, mbox: &str, seen: Option<u64>) {
+        let Some(seen) = seen else {
+            return;
+        };
+        let mut map = self.dirty_map();
+        let key = (acct.to_owned(), mbox.to_owned());
+        if map.get(&key) == Some(&seen) {
+            map.remove(&key);
+        }
+    }
+
+    /// Forget every mark of an account (its cache is being cleared).
+    pub(crate) fn clear_marks(&self, acct: &str) {
+        self.dirty_map()
+            .retain(|(a, _), _| a != acct);
     }
 
     /// The worker commands are queued for, once one is attached. Without it, mutating
@@ -96,8 +157,8 @@ pub struct Synced {
 }
 
 impl<C: Connector> Engine<C> {
-    /// Sync `mailbox` if its cache is older than the freshness interval, or always if
-    /// `force`. Falls back to the cached data, marked stale, when the sync fails and the
+    /// Sync `mailbox` if its cache is older than the freshness interval or it is marked stale
+    /// ([`CacheHandle::mark_stale`]), or always if `force`. Falls back to the cached data, marked stale, when the sync fails and the
     /// mailbox was synced before — unless it failed because the account is not logged in or
     /// its credentials were refused ([`crate::error::needs_user`]), which is an error. Errors
     /// without a cache.
@@ -117,7 +178,9 @@ impl<C: Connector> Engine<C> {
         let now = (h
             .sync
             .clock)();
+        let mark = h.mark_of(&account.id, mailbox);
         if !force
+            && mark.is_none()
             && let Some(s) = &cached
             && now.saturating_sub(s.last_sync)
                 < h.freshness
@@ -140,10 +203,13 @@ impl<C: Connector> Engine<C> {
             })
             .await;
         match (synced, cached) {
-            (Ok(report), _) => Ok(Synced {
-                state: report.state,
-                stale: None,
-            }),
+            (Ok(report), _) => {
+                h.clear_mark(&account.id, mailbox, mark);
+                Ok(Synced {
+                    state: report.state,
+                    stale: None,
+                })
+            }
             // Not logged in, or the credentials were refused: the user has to act, so say so
             // instead of quietly serving the cache.
             (Err(e), Some(_)) if crate::error::needs_user(&e) => Err(e),
@@ -153,6 +219,35 @@ impl<C: Connector> Engine<C> {
             }),
             (Err(e), None) => Err(e),
         }
+    }
+
+    /// After changing `mailbox` on the server directly (not through the queue): drop the
+    /// `removed` UIDs (expunged there) from the cache and mark the mailbox stale, so the next
+    /// read syncs it. Without this a direct delete stays visible — and readable — from the
+    /// cache until the freshness interval runs out. A no-op without a cache.
+    pub(crate) fn note_direct_change(&self, account: &Account, mailbox: &str, removed: &[u32]) {
+        let Some(h) = self.cache_handle() else {
+            return;
+        };
+        let mailbox = canonical_mailbox(mailbox);
+        if !removed.is_empty() {
+            let r = h
+                .tables
+                .mailbox_state(&account.id, mailbox)
+                .and_then(|s| match s {
+                    Some(s) => h
+                        .tables
+                        .remove_messages(&account.id, mailbox, s.uidvalidity, removed),
+                    None => Ok(()),
+                });
+            if let Err(e) = r {
+                tracing::warn!(
+                    "removing expunged messages of {} {mailbox} from the cache: {e:#}",
+                    account.id
+                );
+            }
+        }
+        h.mark_stale(&account.id, mailbox);
     }
 
     /// A listing from the cache, or `None` when the engine has no cache, or the mailbox is
@@ -422,6 +517,10 @@ impl<C: Connector> Engine<C> {
                     .clone();
                 h.tables
                     .put_flags(acct, mailbox, uidv, uid, &flags)?;
+                // The server's flags predate any change still queued for this mailbox:
+                // re-apply those, as a sync does, so the cache keeps showing them.
+                h.queue
+                    .replay_mailbox(&*h.tables, acct, mailbox, uidv)?;
             }
         }
         Ok(Some(fetched))
@@ -639,6 +738,150 @@ mod tests {
             .unwrap();
         assert_eq!(uids(&page), vec![3, 1]);
         assert_eq!(page.total, 2);
+    }
+
+    #[tokio::test]
+    async fn a_direct_delete_is_gone_from_the_cache_at_once() {
+        let t = setup();
+        t.engine
+            .fetch_message(&t.account, "INBOX", 2, false)
+            .await
+            .unwrap();
+        t.engine
+            .delete_messages(&t.account, "INBOX", &[2])
+            .await
+            .unwrap();
+        let page = t
+            .engine
+            .list_messages(&t.account, "INBOX", false, 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(uids(&page), vec![3, 1], "within the freshness interval");
+        assert!(
+            t.engine
+                .fetch_message(&t.account, "INBOX", 2, false)
+                .await
+                .is_err(),
+            "its cached body is gone too"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_direct_flag_change_resyncs_and_keeps_the_checkpoint_time() {
+        let t = setup();
+        t.engine
+            .list_messages(&t.account, "INBOX", false, 0, 10)
+            .await
+            .unwrap();
+        t.engine
+            .update_flags(&t.account, "INBOX", &[1], &["starred".into()], &[])
+            .await
+            .unwrap();
+        let h = t
+            .engine
+            .cache_handle()
+            .unwrap();
+        assert!(
+            h.is_marked_stale(
+                &t.account
+                    .id,
+                "INBOX"
+            )
+        );
+        assert_ne!(
+            t.cache
+                .mailbox_state(
+                    &t.account
+                        .id,
+                    "INBOX"
+                )
+                .unwrap()
+                .unwrap()
+                .last_sync,
+            0,
+            "not reported as never synced"
+        );
+        let page = t
+            .engine
+            .list_messages(&t.account, "INBOX", false, 0, 10)
+            .await
+            .unwrap();
+        assert!(page.messages[2].flagged);
+        assert!(
+            !h.is_marked_stale(
+                &t.account
+                    .id,
+                "INBOX"
+            )
+        );
+    }
+
+    fn with_drafts(t: &Setup) {
+        t.server
+            .add_mailbox("Drafts", Some(crate::imap::SpecialUse::Drafts));
+        t.server
+            .add_message(
+                "Drafts",
+                rfc822("Me <me@example.com>", "Draft one", "first"),
+            );
+    }
+
+    #[tokio::test]
+    async fn a_sent_draft_cannot_be_read_and_sent_again() {
+        let t = setup();
+        with_drafts(&t);
+        // send_draft reads the draft (caching its body), sends it, then removes it.
+        let first = t
+            .engine
+            .fetch_message(&t.account, "Drafts", 1, false)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&first.raw).contains("Draft one"));
+        assert!(
+            t.engine
+                .remove_sent_draft(&t.account, "Drafts", 1)
+                .await
+        );
+        // A second send_draft of the same UID starts with the same read: it must fail
+        // instead of serving the cached body.
+        assert!(
+            t.engine
+                .fetch_message(&t.account, "Drafts", 1, false)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn replacing_a_draft_shows_at_once() {
+        let t = setup();
+        with_drafts(&t);
+        let page = t
+            .engine
+            .list_messages(&t.account, "Drafts", false, 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(uids(&page), vec![1]);
+        t.engine
+            .save_draft(
+                &t.account,
+                &crate::compose::Compose {
+                    to: vec!["you@example.com".into()],
+                    subject: "Draft two".into(),
+                    text: Some("second".into()),
+                    ..Default::default()
+                },
+                Some(1),
+            )
+            .await
+            .unwrap();
+        let page = t
+            .engine
+            .list_messages(&t.account, "Drafts", false, 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(uids(&page), vec![2]);
+        assert_eq!(page.messages[0].subject, "Draft two");
     }
 
     #[tokio::test]

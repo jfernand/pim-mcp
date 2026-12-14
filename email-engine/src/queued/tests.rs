@@ -460,6 +460,36 @@ async fn an_ignored_change_is_queued_applied_locally_and_done_later() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn reading_a_message_keeps_its_queued_flag_change() {
+    let t = setup();
+    t.list("INBOX")
+        .await;
+    t.server
+        .inject(
+            Fault::new(Failure::Ignore)
+                .on(F::Store)
+                .always(),
+        );
+    let (_, _, m) = t
+        .engine
+        .update_flags(&t.account, "INBOX", &[1], &strings(&["starred"]), &[])
+        .await
+        .unwrap();
+    assert_eq!(m.status, CommandStatus::Queued);
+    // The body is not cached yet: the read fetches it with the server's (older) flags.
+    let fetched = t
+        .engine
+        .fetch_message(&t.account, "INBOX", 1, false)
+        .await
+        .unwrap();
+    assert!(!has(&fetched.flags, "\\Flagged"), "the server's flags");
+    assert!(
+        has(&t.cached_flags(1), "\\Flagged"),
+        "the queued change is still shown"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn offline_changes_are_queued_against_the_cached_mailbox() {
     let t = setup();
     t.list("INBOX")

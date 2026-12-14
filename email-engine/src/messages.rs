@@ -554,13 +554,16 @@ impl<C: Connector> Engine<C> {
         {
             return Ok((add, remove, m));
         }
-        self.with_session(account, Some(mailbox), async |s| {
-            s.store_flags(uids, FlagOp::Add, &add)
-                .await?;
-            s.store_flags(uids, FlagOp::Remove, &remove)
-                .await
-        })
-        .await?;
+        let r = self
+            .with_session(account, Some(mailbox), async |s| {
+                s.store_flags(uids, FlagOp::Add, &add)
+                    .await?;
+                s.store_flags(uids, FlagOp::Remove, &remove)
+                    .await
+            })
+            .await;
+        self.note_direct_change(account, mailbox, &[]);
+        r?;
         Ok((add, remove, Mutation::direct()))
     }
 
@@ -591,10 +594,15 @@ impl<C: Connector> Engine<C> {
         {
             return Ok((dest, m));
         }
-        self.with_session(account, Some(mailbox), async |s| {
-            imap::move_messages(s, uids, &dest).await
-        })
-        .await?;
+        let r = self
+            .with_session(account, Some(mailbox), async |s| {
+                imap::move_messages(s, uids, &dest).await
+            })
+            .await;
+        let moved: &[u32] = if r.is_ok() { uids } else { &[] };
+        self.note_direct_change(account, mailbox, moved);
+        self.note_direct_change(account, &dest, &[]);
+        r?;
         Ok((dest, Mutation::direct()))
     }
 
@@ -624,11 +632,14 @@ impl<C: Connector> Engine<C> {
         {
             return Ok((dest, m));
         }
-        self.with_session(account, Some(mailbox), async |s| {
-            s.copy_uids(uids, &dest)
-                .await
-        })
-        .await?;
+        let r = self
+            .with_session(account, Some(mailbox), async |s| {
+                s.copy_uids(uids, &dest)
+                    .await
+            })
+            .await;
+        self.note_direct_change(account, &dest, &[]);
+        r?;
         Ok((dest, Mutation::direct()))
     }
 
@@ -652,12 +663,16 @@ impl<C: Connector> Engine<C> {
         {
             return Ok(m);
         }
-        self.with_session(account, Some(mailbox), async |s| {
-            s.store_flags(uids, FlagOp::Add, &["\\Deleted".into()])
-                .await?;
-            imap::expunge_uids(s, uids).await
-        })
-        .await?;
+        let r = self
+            .with_session(account, Some(mailbox), async |s| {
+                s.store_flags(uids, FlagOp::Add, &["\\Deleted".into()])
+                    .await?;
+                imap::expunge_uids(s, uids).await
+            })
+            .await;
+        let deleted: &[u32] = if r.is_ok() { uids } else { &[] };
+        self.note_direct_change(account, mailbox, deleted);
+        r?;
         Ok(Mutation::direct())
     }
 
@@ -680,13 +695,28 @@ impl<C: Connector> Engine<C> {
         {
             imap::quote(l)?;
         }
-        self.with_session(account, Some(mailbox), async |s| {
-            s.store_gmail_labels(uids, FlagOp::Add, add)
-                .await?;
-            s.store_gmail_labels(uids, FlagOp::Remove, remove)
-                .await
-        })
-        .await
+        let r = self
+            .with_session(account, Some(mailbox), async |s| {
+                s.store_gmail_labels(uids, FlagOp::Add, add)
+                    .await?;
+                s.store_gmail_labels(uids, FlagOp::Remove, remove)
+                    .await
+            })
+            .await;
+        // Labels are mailboxes on Gmail: the messages may have appeared in, or left, any
+        // cached mailbox (removing the current mailbox's own label takes them out of it).
+        // Mark them all stale rather than guess the label-to-mailbox mapping.
+        if let Some(h) = self.cache_handle() {
+            let mut cached = h
+                .tables
+                .mailboxes(&account.id)
+                .unwrap_or_default();
+            cached.push(mailbox.to_owned());
+            for m in cached {
+                h.mark_stale(&account.id, &m);
+            }
+        }
+        r
     }
 }
 

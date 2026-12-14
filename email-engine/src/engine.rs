@@ -180,6 +180,21 @@ impl<C: Connector> Engine<C> {
             .remove(account_id);
     }
 
+    /// Run `f` holding the account's session slot, without connecting. Every
+    /// [`with_session`](Self::with_session) call — each sync included — holds the same slot,
+    /// so a read-modify-write of a mailbox checkpoint done here cannot interleave with a
+    /// sync writing it.
+    pub(crate) async fn with_account_lock<T>(&self, account_id: &str, f: impl FnOnce() -> T) -> T {
+        let slot = self
+            .pool
+            .slot(account_id)
+            .await;
+        let _guard = slot
+            .lock()
+            .await;
+        f()
+    }
+
     /// Run `f` with a live IMAP session for the account, optionally with `mailbox` selected.
     /// Reconnects once if the cached session turns out to be dead.
     pub async fn with_session<T, F>(

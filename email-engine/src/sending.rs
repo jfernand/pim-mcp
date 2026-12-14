@@ -104,7 +104,8 @@ impl<C: Connector> Engine<C> {
                         Ok(sent) => format!("copy saved to {sent}"),
                         Err(e) => format!("sent, but saving a copy to Sent failed: {e:#}"),
                     });
-                if r.is_ok() {
+                if let Ok(sent) = &r {
+                    self.note_direct_change(account, sent, &[]);
                     report.sent_copy = Some(Mutation::direct());
                 }
             }
@@ -128,6 +129,7 @@ impl<C: Connector> Engine<C> {
                             .await
                     })
                     .await;
+                self.note_direct_change(account, mailbox, &[]);
             }
         }
         Ok(report)
@@ -141,20 +143,33 @@ impl<C: Connector> Engine<C> {
         replace_uid: Option<u32>,
     ) -> Result<String> {
         let raw = compose::build(account, c, true)?.formatted();
-        self.with_session(account, None, async |s| {
-            let drafts = imap::find_special(s, SpecialUse::Drafts).await?;
-            s.append(&drafts, &["\\Draft".into(), "\\Seen".into()], &raw)
-                .await?;
-            if let Some(old) = replace_uid {
-                s.select(&drafts, false)
+        // Drafts are not queued; keep the cache in step by hand. The mailbox is known only
+        // once found, so it is reported out of the session even when a later step fails.
+        let mut found = None;
+        let r = self
+            .with_session(account, None, async |s| {
+                let drafts = imap::find_special(s, SpecialUse::Drafts).await?;
+                found = Some(drafts.clone());
+                s.append(&drafts, &["\\Draft".into(), "\\Seen".into()], &raw)
                     .await?;
-                s.store_flags(&[old], FlagOp::Add, &["\\Deleted".into()])
-                    .await?;
-                imap::expunge_uids(s, &[old]).await?;
-            }
-            Ok(drafts)
-        })
-        .await
+                if let Some(old) = replace_uid {
+                    s.select(&drafts, false)
+                        .await?;
+                    s.store_flags(&[old], FlagOp::Add, &["\\Deleted".into()])
+                        .await?;
+                    imap::expunge_uids(s, &[old]).await?;
+                }
+                Ok(drafts)
+            })
+            .await;
+        if let Some(drafts) = &found {
+            let removed: &[u32] = match (&r, replace_uid) {
+                (Ok(_), Some(old)) => &[old],
+                _ => &[],
+            };
+            self.note_direct_change(account, drafts, removed);
+        }
+        r
     }
 
     /// A threaded reply to message `uid` in `mailbox`, quoting the original.
@@ -219,13 +234,31 @@ impl<C: Connector> Engine<C> {
             .send(account, &c, None)
             .await?;
         let removed = self
-            .with_session(account, Some(&drafts), async |s| {
+            .remove_sent_draft(account, &drafts, uid)
+            .await;
+        Ok((c, report, removed))
+    }
+
+    /// Expunge draft `uid` from `drafts` once it has been sent, and drop it from the cache
+    /// at once: a cached copy left behind would let `send_draft` read — and send — it again.
+    /// Whether the server removed it.
+    pub(crate) async fn remove_sent_draft(
+        &self,
+        account: &Account,
+        drafts: &str,
+        uid: u32,
+    ) -> bool {
+        let removed = self
+            .with_session(account, Some(drafts), async |s| {
                 s.store_flags(&[uid], FlagOp::Add, &["\\Deleted".into()])
                     .await?;
                 imap::expunge_uids(s, &[uid]).await
             })
             .await
             .is_ok();
-        Ok((c, report, removed))
+        // Even if the server did not confirm it, the draft may be gone: resync, and never
+        // serve the cached body again.
+        self.note_direct_change(account, drafts, &[uid]);
+        removed
     }
 }

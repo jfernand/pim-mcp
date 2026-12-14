@@ -273,6 +273,7 @@ impl<C: Connector> Engine<C> {
                         .seq,
                 )?;
         }
+        h.clear_marks(account_id);
         h.tables
             .clear_account(account_id)
     }
@@ -391,17 +392,23 @@ impl<C: Connector> Engine<C> {
     pub async fn resync_from_server(&self, account: &Account, mailbox: &str) -> Result<Synced> {
         let mailbox = canonical_mailbox(mailbox);
         let h = self.cache_required()?;
-        if let Some(mut state) = h
-            .tables
-            .mailbox_state(&account.id, mailbox)?
-            && state
-                .highest_modseq
-                .is_some()
-        {
-            state.highest_modseq = None;
-            h.tables
-                .put_mailbox_state(&account.id, mailbox, &state)?;
-        }
+        // Under the account's session lock: a sync running now writes its checkpoint under
+        // it too, so this edit is neither lost nor clobbers that checkpoint.
+        self.with_account_lock(&account.id, || -> Result<()> {
+            if let Some(mut state) = h
+                .tables
+                .mailbox_state(&account.id, mailbox)?
+                && state
+                    .highest_modseq
+                    .is_some()
+            {
+                state.highest_modseq = None;
+                h.tables
+                    .put_mailbox_state(&account.id, mailbox, &state)?;
+            }
+            Ok(())
+        })
+        .await?;
         self.ensure_synced(account, mailbox, true)
             .await
     }
@@ -486,9 +493,9 @@ impl<C: Connector> Engine<C> {
 }
 
 /// The worker [`Hooks`] for an engine: a permanent failure resyncs the mailbox in the
-/// background with [`Engine::resync_from_server`] (so the cache reverts to the server's state), and a confirmed move, copy or
-/// append marks its destination stale (its checkpoint's `last_sync` is reset), so the next
-/// read syncs it.
+/// background with [`Engine::resync_from_server`] (so the cache reverts to the server's
+/// state), and a confirmed move, copy or append marks its destination stale
+/// ([`CacheHandle::mark_stale`]), so the next read syncs it.
 pub struct EngineHooks<C: Connector> {
     engine: Weak<Engine<C>>,
 }
@@ -530,18 +537,8 @@ impl<C: Connector> Hooks for EngineHooks<C> {
         else {
             return;
         };
-        let Some(h) = engine.cache_handle() else {
-            return;
-        };
-        let mailbox = canonical_mailbox(mailbox);
-        if let Ok(Some(mut state)) = h
-            .tables
-            .mailbox_state(account, mailbox)
-        {
-            state.last_sync = 0;
-            let _ = h
-                .tables
-                .put_mailbox_state(account, mailbox, &state);
+        if let Some(h) = engine.cache_handle() {
+            h.mark_stale(account, mailbox);
         }
     }
 }
