@@ -10,7 +10,8 @@ use anyhow::{Result, bail};
 use super::{CacheTables, CachedMessage, MailboxList, MailboxState};
 use crate::envelope::{Envelope, FlagState};
 
-type MsgKey = (String, String, u32, u32);
+/// `(account, mailbox, uidvalidity, uid)`.
+pub type MsgKey = (String, String, u32, u32);
 
 #[derive(Default)]
 struct Tables {
@@ -23,6 +24,18 @@ struct Tables {
     /// Writes left before every write fails (`None`: never fail).
     writes_left: Option<usize>,
     writes: usize,
+}
+
+/// Everything a [`MemCache`] stores, for comparing whole caches in tests (e.g. that a sync
+/// interrupted by a crash and then rerun ends exactly where an uninterrupted one does).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Snapshot {
+    pub states: BTreeMap<(String, String), MailboxState>,
+    pub lists: BTreeMap<String, MailboxList>,
+    pub envelopes: BTreeMap<MsgKey, Envelope>,
+    pub flags: BTreeMap<MsgKey, FlagState>,
+    pub bodies: BTreeMap<MsgKey, Vec<u8>>,
+    pub texts: BTreeMap<MsgKey, String>,
 }
 
 /// An in-memory cache. Cheap to create; clone-free (share it behind an `Arc`).
@@ -68,6 +81,47 @@ impl MemCache {
         self.lock()
             .envelopes
             .len()
+    }
+
+    /// A copy of everything stored.
+    pub fn snapshot(&self) -> Snapshot {
+        let t = self.lock();
+        Snapshot {
+            states: t
+                .states
+                .clone(),
+            lists: t
+                .lists
+                .clone(),
+            envelopes: t
+                .envelopes
+                .clone(),
+            flags: t
+                .flags
+                .clone(),
+            bodies: t
+                .bodies
+                .clone(),
+            texts: t
+                .texts
+                .clone(),
+        }
+    }
+
+    /// A cache holding exactly `snap`, with no write failures scheduled.
+    pub fn from_snapshot(snap: Snapshot) -> Self {
+        Self {
+            t: Mutex::new(Tables {
+                states: snap.states,
+                lists: snap.lists,
+                envelopes: snap.envelopes,
+                flags: snap.flags,
+                bodies: snap.bodies,
+                texts: snap.texts,
+                writes_left: None,
+                writes: 0,
+            }),
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Tables> {
