@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 91401b0ab222af6a3091cc7be77799291fcaeca3bc579cde72f2adbeed77aad2 # shrinks to seed = ([None, None, None], [(1, 1, 2, [], false)]), ops = [SetFlags { mailbox: "Archive", uidvalidity: 1, uids: [2], add: ["\\Seen", "$X"], remove: ["\\Seen"] }]
+cc fff08306c891e4fc41d4f26f032e59721cef09ab38af06a90ccca3b671505de4 # shrinks to seed = ([None, None, None], [(1, 1, 5, [], false)]), ops = [SetFlags { mailbox: "Archive", uidvalidity: 1, uids: [5], add: [], remove: ["\\Seen"] }, SetFlags { mailbox: "Archive", uidvalidity: 1, uids: [5], add: ["\\Seen", "\\Flagged"], remove: [] }]
