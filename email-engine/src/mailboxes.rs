@@ -104,7 +104,9 @@ impl<C: Connector> Engine<C> {
             s.delete_mailbox(name)
                 .await
         })
-        .await
+        .await?;
+        self.forget_mailbox(account, name);
+        Ok(())
     }
 
     pub async fn rename_mailbox(
@@ -117,7 +119,10 @@ impl<C: Connector> Engine<C> {
             s.rename_mailbox(name, new_name)
                 .await
         })
-        .await
+        .await?;
+        // The messages now live under the new name; it syncs afresh on first read.
+        self.forget_mailbox(account, name);
+        Ok(())
     }
 
     /// The real mailbox `name` refers to. Well-known names (see [`special_name`]) resolve to

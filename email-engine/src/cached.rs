@@ -227,6 +227,41 @@ impl<C: Connector> Engine<C> {
     /// `removed` UIDs (expunged there) from the cache and mark the mailbox stale, so the next
     /// read syncs it. Without this a direct delete stays visible — and readable — from the
     /// cache until the freshness interval runs out. A no-op without a cache.
+    /// Drop everything cached for `mailbox` and the mailboxes under it, after it was deleted or
+    /// renamed on the server. Children are recognised by either common hierarchy delimiter.
+    /// Failures are logged: the cache is a view, and a later sync of the name finds it gone.
+    pub(crate) fn forget_mailbox(&self, account: &Account, mailbox: &str) {
+        let Some(h) = self.cache_handle() else {
+            return;
+        };
+        let mailbox = canonical_mailbox(mailbox);
+        let cached = match h
+            .tables
+            .mailboxes(&account.id)
+        {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::warn!("listing cached mailboxes of {}: {e:#}", account.id);
+                return;
+            }
+        };
+        for m in cached
+            .iter()
+            .filter(|m| {
+                m.as_str() == mailbox
+                    || m.strip_prefix(mailbox)
+                        .is_some_and(|rest| rest.starts_with(['/', '.']))
+            })
+        {
+            if let Err(e) = h
+                .tables
+                .clear_mailbox_except(&account.id, m, None)
+            {
+                tracing::warn!("clearing the cache of {} {m}: {e:#}", account.id);
+            }
+        }
+    }
+
     pub(crate) fn note_direct_change(&self, account: &Account, mailbox: &str, removed: &[u32]) {
         let Some(h) = self.cache_handle() else {
             return;
@@ -719,6 +754,49 @@ mod tests {
             0,
             "fresh: no server reads"
         );
+    }
+
+    #[tokio::test]
+    async fn deleting_or_renaming_a_mailbox_forgets_its_cache() {
+        let t = setup();
+        t.server
+            .add_mailbox("Work", None)
+            .add_mailbox("Work/2026", None)
+            .add_mailbox("Workshop", None);
+        for m in ["Work", "Work/2026", "Workshop"] {
+            t.server
+                .add_message(m, rfc822("A <a@example.com>", m, "x"));
+            t.engine
+                .list_messages(&t.account, m, false, 0, 10)
+                .await
+                .unwrap();
+        }
+        let cached = || {
+            t.cache
+                .mailboxes(
+                    &t.account
+                        .id,
+                )
+                .unwrap()
+        };
+        t.engine
+            .rename_mailbox(&t.account, "Work", "Jobs")
+            .await
+            .unwrap();
+        assert_eq!(
+            cached(),
+            vec!["Workshop".to_string()],
+            "Work and its children are gone, Workshop stays"
+        );
+        t.engine
+            .list_messages(&t.account, "INBOX", false, 0, 10)
+            .await
+            .unwrap();
+        t.engine
+            .delete_mailbox(&t.account, "Workshop")
+            .await
+            .unwrap();
+        assert_eq!(cached(), vec!["INBOX".to_string()]);
     }
 
     #[tokio::test]
