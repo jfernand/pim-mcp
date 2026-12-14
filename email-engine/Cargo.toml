@@ -39,6 +39,7 @@ tokio = { version = "1.54.1", features = ["rt", "net", "time", "sync", "io-util"
 tokio-rustls = "0.26.6"
 toml = "1.1.8"
 url = "2.5.8"
+yabiir-tables = { path = "/data/RustroverProjects/yabiir/crates/yabiir-tables", features = ["json", "postcard", "lz4"] }
 webpki-root-certs = "1.0.10"
 
 [dev-dependencies]

@@ -10,6 +10,9 @@
 //! records live under a prefix nothing reads until [`CacheTables::clear_mailbox_except`]
 //! removes them.
 
+#[cfg(test)]
+mod conformance;
+pub mod disk;
 pub mod memory;
 pub mod queue;
 pub mod search;
