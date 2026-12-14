@@ -79,12 +79,40 @@ stalled server fails the call instead of hanging every later call for that accou
 All connections (IMAP, SMTP, OAuth) use Mozilla's root store from `webpki-root-certs` rather
 than the OS store, minus every eMudhra/emSign root following the October 2026 key compromise.
 
+## Local cache and command queue
+
+Listing, searching and reading are served from a local cache, and changes (flags, moves,
+copies, deletes, the Sent copy) go through a durable command queue: they show in the cache at
+once, run on the server in the background, are retried when the network fails, and are
+reported `done` only once the server has confirmed them and a read-back agrees. Until then a
+tool reports `queued`; `pending_commands` lists what is still waiting.
+
+| What | Where (Linux) | Notes |
+|---|---|---|
+| Cache | `~/.cache/email-mcp/cache` | Headers and flags of synced mailboxes; bodies once read. Disposable: deleting it costs a resync. Override with `EMAIL_MCP_CACHE_DIR`. |
+| Queue | `~/.local/share/email-mcp/queue` | Pending changes; never deleted automatically. Override the parent with `EMAIL_MCP_DATA_DIR`. |
+
+```toml
+[cache]
+enabled = true        # false: every tool talks to the server directly, as before
+freshness_secs = 60   # a read syncs the mailbox first if its last sync is older
+```
+
+A mailbox is synced when it is read and its cache is older than `freshness_secs`, or when a
+tool is called with `refresh: true`. If the server cannot be reached, results come from the
+cache and say they are stale; a body-text search over messages that were never read is then
+marked partial.
+
+**Mail at rest is plain text.** The cache and queue are protected only by file permissions
+(directories 0700). lz4 compression is not encryption. `~/.cache` is copied by some backup
+tools; exclude it if that matters to you. Only one `email-mcp` process uses the cache at a
+time; a second one runs uncached.
+
 ## Future work
 
-- **Local message cache.** Every read currently goes to the IMAP server. Caching headers and
-  bodies locally (keyed by mailbox UIDVALIDITY + UID, kept in sync with CONDSTORE/QRESYNC where
-  the server supports it) would make listing and searching large mailboxes fast, cut the load
-  on the server, and allow offline reading.
+- A shared daemon, so several agent sessions can use one cache.
+- IMAP IDLE instead of polling, and QRESYNC for cheaper expunge detection.
+- Encryption at rest for the cache and queue.
 
 ## License
 
