@@ -155,11 +155,12 @@ own. It is synchronous like yabiir; async callers wrap it in #cd[spawn_blocking]
 ```rust
 pub struct Db { /* one Engine, one directory, one lock */ }
 impl Db {
-    pub fn open(dir: &Path, opts: Options) -> Result<Db>;
+    pub fn open(dir: &Path, opts: Options, schema: &[TableInfo]) -> Result<Db>;
     pub fn table<K: Key, V>(&self, def: &TableDef<K, V>) -> Result<Table<'_, K, V>>;
 }
 
-pub struct TableDef<K, V> {
+pub struct TableDef<K, V> {   // a const, defined in code
+    pub id: u16,              // fixed; 0 is the schema record; never reused
     pub name: &'static str,   // ASCII, non-empty, no NUL
     pub version: u32,
     pub codec: ValueCodec,
@@ -180,9 +181,8 @@ impl<K: Key, V> Table<'_, K, V> {
 
 #spec(
   ("Physical key", [`{table id: u16 BE} {encoded key}` — 2 bytes of overhead per key; tables are disjoint key ranges of one store]),
-  ("Table ids", [Assigned by the catalog the first time a table is opened: one more than the highest id ever assigned. Id #cd[0] is the catalog itself. Ids are #key[never reused], so leftovers of a dropped table can never surface in a new one]),
-  ("Catalog", [Table #cd[0]: `0x0000 {encoded name}` → #cd[{ id, version, codec }], loaded into memory at #cd[Db::open] (one prefix scan)]),
-  ("Dropping", [#cd[Db::drop_table(name)] deletes the id's range first, then the catalog entry; a crash in between is finished on the next drop or open]),
+  ("Table ids", [#key[Fixed in code] (rev 5): every table is a #cd[const] definition with its own #cd[u16] id. Id #cd[0] holds the store's schema record. Retired ids are kept in a list so they are #key[never reused], and leftovers of a dropped table can never surface in a new one]),
+  ("Schema record", [Id #cd[0]: every table's #cd[{ id, name, version, codec }], checked at #cd[Db::open]. A table no longer declared is cleared (#cd[scan_keys] + batched deletes) and its id retired]),
   ("Inspection", [Keys are no longer readable in yabiir's #cd[kv]\; a small #cd[yabiir-tables] CLI (#cd[tables], #cd[dump TABLE]) decodes them via the catalog]),
   ("Schema check", [Reopening a table with a different version or codec returns #cd[Error::SchemaMismatch]\; the caller decides — the cache wipes and rebuilds, the queue migrates]),
 )
@@ -599,7 +599,7 @@ Rev 4's steps 1.1–1.4 (benchmarks, ordered keydir, scans, release) are done in
   ("Step", "Work and exit criterion"),
   ([2.1], [Crate skeleton and the #cd[Key] encoding: integers, escaped strings and byte strings, tuples, #cd[KeyPrefix] and #cd[prefix!]. Property tests: encoded order equals logical order, decoding round-trips. Pure code — can run alongside Phase 1.]),
   ([2.2], [Value codecs: header byte, JSON / postcard / raw, lz4 above a minimum size. Tests for round-trips, incompressible values, and corrupt input returning an error, not a panic.]),
-  ([2.3], [#cd[Db] over an #cd[Engine] opened with #cd[KeyOrder::Sorted], and table ids: either the catalog (#cd[u16] ids never reused, #cd[drop_table]) or fixed #cd[const] ids with one schema-version record per store, since every table is defined in code — decide here. #cd[SchemaMismatch] either way.]),
+  ([2.3], [#cd[Db] over an #cd[Engine] opened with #cd[KeyOrder::Sorted], with #key[fixed #cd[const] #cd[u16] table ids] defined in code and one schema record per store at id 0 (each table's id, name, version and codec)\; retired ids are listed so they are never reused. #cd[SchemaMismatch] on reopen with a different version or codec.]),
   ([2.4], [The #cd[Table] API over #cd[scan_page] / #cd[scan_keys_page] / #cd[write_batch]: #cd[get], #cd[put], #cd[delete], #cd[range] / #cd[prefix] with #cd[.reverse()] and #cd[.limit()], #cd[delete_prefix], #cd[clear]. Table-isolation tests.]),
   ([2.5], [Inspection CLI (#cd[tables], #cd[dump TABLE])\; publish 0.1.0.]),
 )
@@ -663,6 +663,6 @@ Rev 4's steps 1.1–1.4 (benchmarks, ordered keydir, scans, release) are done in
 - Transactions in #cd[yabiir-tables], if a use ever needs real atomicity.
 
 #callout(kind: "ok", "Review status")[
-  All questions raised in review rounds 1–4 are settled. Revision 5 opens one: catalog-assigned
-  or fixed table ids (step 2.3).
+  All questions raised in review rounds 1–4 are settled. Revision 5's one question — catalog or
+  fixed table ids — was settled on 2026-12-14: fixed ids plus a schema record (step 2.3).
 ]
