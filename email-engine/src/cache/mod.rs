@@ -16,6 +16,7 @@ pub mod disk;
 pub mod memory;
 pub mod queue;
 pub mod search;
+pub mod stores;
 pub mod sync;
 pub mod worker;
 
