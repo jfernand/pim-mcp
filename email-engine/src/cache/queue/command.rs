@@ -17,7 +17,34 @@ pub struct Command {
     /// UTC seconds before which the worker must not retry it (backoff); 0 means now.
     #[serde(default)]
     pub not_before: i64,
+    /// What the worker recorded before it first sent the command to the server. Present means
+    /// the command may already have reached the server, so the worker verifies before sending
+    /// it again (see [`crate::cache::worker`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared: Option<Prepared>,
     pub op: Op,
+}
+
+/// The worker's record, written before a command is first sent, of what to look for when
+/// verifying it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Prepared {
+    /// The messages a `Move`, `Copy` or `Append` should make appear in its destination,
+    /// identified by Message-ID. Empty for the other ops, and for messages without one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<Target>,
+}
+
+/// One message expected in a destination mailbox.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Target {
+    /// Its UID in the source mailbox (`None` for `Append`).
+    pub uid: Option<u32>,
+    /// Its Message-ID, without angle brackets.
+    pub message_id: String,
+    /// How many messages with this Message-ID the destination held before the command was
+    /// first sent; the command took effect once there are more.
+    pub before: u32,
 }
 
 /// Where a command is in its life. A confirmed command is deleted, so there is no `Done`.

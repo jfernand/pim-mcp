@@ -129,6 +129,13 @@ fn command_json_round_trips() {
             attempts: 2,
             state: states[i % 3].clone(),
             not_before: 9,
+            prepared: (i % 2 == 0).then(|| Prepared {
+                targets: vec![Target {
+                    uid: Some(3),
+                    message_id: "a@b".into(),
+                    before: 1,
+                }],
+            }),
             op,
         };
         let back: Command = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
@@ -404,6 +411,51 @@ fn seq_continues_after_restart() {
         })
         .collect();
     assert_eq!(seqs, vec![2, 3, 4]);
+}
+
+#[test]
+fn seq_is_never_reused_after_the_queue_empties_and_restarts() {
+    let c = inbox();
+    let (store, q) = queue();
+    for _ in 0..3 {
+        q.enqueue(A, set_flags(&[1], &["$X"], &[]), &c)
+            .unwrap();
+    }
+    for seq in 1..=3 {
+        q.remove(seq)
+            .unwrap();
+    }
+    assert_eq!(
+        store
+            .last_seq()
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .seq_high_water()
+            .unwrap(),
+        3
+    );
+    let q = Queue::open(store.clone()).unwrap();
+    let e = q
+        .enqueue(A, expunge(&[1]), &c)
+        .unwrap();
+    assert_eq!(
+        e.command
+            .seq,
+        4
+    );
+    // The mark never goes down.
+    store
+        .set_seq_high_water(2)
+        .unwrap();
+    assert_eq!(
+        store
+            .seq_high_water()
+            .unwrap(),
+        4
+    );
 }
 
 #[test]

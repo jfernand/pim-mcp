@@ -21,6 +21,12 @@ pub struct Stored {
 pub trait QueueStore: Send + Sync {
     /// The highest `seq` stored (a reverse scan with limit 1), if any.
     fn last_seq(&self) -> Result<Option<u64>>;
+    /// The highest `seq` ever handed out, 0 if none: a single meta record, which survives the
+    /// commands themselves being deleted. Seqs are reported to the agent, so one must never be
+    /// reused, even after the queue empties and the process restarts.
+    fn seq_high_water(&self) -> Result<u64>;
+    /// Record `seq` as handed out (durable when it returns). Never lowers the mark.
+    fn set_seq_high_water(&self, seq: u64) -> Result<()>;
     /// Store a new command. Fails if its `seq` is already taken (`Cond::Absent`).
     fn insert(&self, cmd: &Command) -> Result<()>;
     fn get(&self, seq: u64) -> Result<Option<Stored>>;
@@ -38,6 +44,8 @@ struct Inner {
     /// seq → (version, JSON): stored encoded, like the real table, so the codec is exercised.
     rows: BTreeMap<u64, (u64, Vec<u8>)>,
     version: u64,
+    /// The `seq` high-water mark (the meta record).
+    high_water: u64,
     writes_left: Option<usize>,
 }
 
@@ -98,6 +106,21 @@ impl QueueStore for MemQueue {
             .keys()
             .next_back()
             .copied())
+    }
+
+    fn seq_high_water(&self) -> Result<u64> {
+        Ok(self
+            .lock()
+            .high_water)
+    }
+
+    fn set_seq_high_water(&self, seq: u64) -> Result<()> {
+        self.write(|t| {
+            t.high_water = t
+                .high_water
+                .max(seq);
+            Ok(())
+        })
     }
 
     fn insert(&self, cmd: &Command) -> Result<()> {

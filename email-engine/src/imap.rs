@@ -14,7 +14,7 @@ use tokio_rustls::rustls::pki_types::ServerName;
 
 use crate::config::Account;
 use crate::envelope;
-use crate::mail_server::{FlagOp, MailServer};
+use crate::mail_server::{FlagOp, MailServer, Refused};
 use crate::oauth::xoauth2_string;
 
 pub type Session = async_imap::Session<TlsStream<TcpStream>>;
@@ -290,13 +290,18 @@ pub async fn fetch_summaries(s: &mut Session, uids: &[u32]) -> Result<Vec<Summar
                 outcome,
             } if *done == tag => {
                 if *status != Status::Ok {
-                    bail!(
+                    let text = format!(
                         "UID FETCH failed: {}",
                         outcome
                             .information
                             .as_deref()
                             .unwrap_or("no reason given")
                     );
+                    return Err(match status {
+                        Status::No => Refused::no(text).into(),
+                        Status::Bad => Refused::bad(text).into(),
+                        _ => anyhow!(text),
+                    });
                 }
                 break;
             }
