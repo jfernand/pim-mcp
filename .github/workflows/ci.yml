@@ -8,12 +8,24 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+defaults:
+  run:
+    working-directory: email-mcp
+
 jobs:
   fmt:
     name: rustfmt
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          path: email-mcp
+      # email-engine depends on yabiir-tables by path (../../yabiir), as on a
+      # developer machine: check yabiir out beside email-mcp.
+      - uses: actions/checkout@v7
+        with:
+          repository: jfernand/yabiir
+          path: yabiir
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
@@ -24,10 +36,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          path: email-mcp
+      # email-engine depends on yabiir-tables by path (../../yabiir), as on a
+      # developer machine: check yabiir out beside email-mcp.
+      - uses: actions/checkout@v7
+        with:
+          repository: jfernand/yabiir
+          path: yabiir
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: email-mcp
       - run: cargo clippy --workspace --all-targets -- -D warnings
       # email-engine's `schema` feature (schemars derives) is on when
       # email-mcp builds it; check the library alone, without it, too.
@@ -42,8 +64,18 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          path: email-mcp
+      # email-engine depends on yabiir-tables by path (../../yabiir), as on a
+      # developer machine: check yabiir out beside email-mcp.
+      - uses: actions/checkout@v7
+        with:
+          repository: jfernand/yabiir
+          path: yabiir
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: email-mcp
       - run: cargo build --workspace --all-targets
       # Includes tests/describe_snapshot.rs: the tool schemas must match
       # the committed tests/describe.json.
@@ -55,9 +87,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          path: email-mcp
+      # email-engine depends on yabiir-tables by path (../../yabiir), as on a
+      # developer machine: check yabiir out beside email-mcp.
+      - uses: actions/checkout@v7
+        with:
+          repository: jfernand/yabiir
+          path: yabiir
       # Keep in step with workspace.package.rust-version in Cargo.toml.
       - uses: dtolnay/rust-toolchain@1.89
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: email-mcp
       # --locked: build exactly the committed Cargo.lock, so a newer
       # dependency release cannot raise the MSRV behind our back.
       - run: cargo check --workspace --all-targets --locked
