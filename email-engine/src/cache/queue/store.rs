@@ -37,6 +37,10 @@ pub trait QueueStore: Send + Sync {
     fn replace(&self, cmd: &Command, expected: u64) -> Result<bool>;
     /// Delete a command; deleting a missing one is fine.
     fn delete(&self, seq: u64) -> Result<()>;
+    /// Bytes the store occupies on disk, if it can tell (for `cache_status`). `None` by default.
+    fn size_bytes(&self) -> Option<u64> {
+        None
+    }
 }
 
 #[derive(Default)]

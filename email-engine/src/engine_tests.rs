@@ -369,7 +369,7 @@ async fn reply_and_forward_quote_the_original() {
 #[tokio::test]
 async fn update_flags_adds_and_removes() {
     let (s, e, a) = setup();
-    let (added, removed) = e
+    let (added, removed, outcome) = e
         .update_flags(
             &a,
             "INBOX",
@@ -381,6 +381,11 @@ async fn update_flags_adds_and_removes() {
         .unwrap();
     assert_eq!(added, strings(&["\\Seen", "$Later"]));
     assert_eq!(removed, strings(&["\\Flagged"]));
+    assert_eq!(
+        outcome,
+        crate::queued::Mutation::direct(),
+        "without a cache: direct, done"
+    );
     assert_eq!(s.flags("INBOX", 2), Some(strings(&["$Later", "\\Seen"])));
     assert_eq!(s.flags("INBOX", 3), Some(strings(&["$Later", "\\Seen"])));
     assert_eq!(s.flags("INBOX", 1), Some(strings(&["\\Seen"])), "untouched");
@@ -403,7 +408,7 @@ async fn invalid_flags_fail_before_connecting() {
 #[tokio::test]
 async fn move_resolves_well_known_names() {
     let (s, e, a) = setup();
-    let dest = e
+    let (dest, _) = e
         .move_messages(&a, "INBOX", &[1, 2], "trash")
         .await
         .unwrap();
@@ -412,7 +417,7 @@ async fn move_resolves_well_known_names() {
     assert_eq!(s.uids("Deleted Messages"), vec![1, 2]);
     assert_eq!(s.count(Op::Move), 1);
 
-    let dest = e
+    let (dest, _) = e
         .move_messages(&a, "INBOX", &[3], "Archive")
         .await
         .unwrap();
@@ -430,7 +435,7 @@ async fn move_honours_the_accounts_trash_mailbox() {
     let mut a = account(Provider::Icloud);
     a.trash_mailbox = Some("Trash".into());
     let e = engine_for(&s, &a);
-    let dest = e
+    let (dest, _) = e
         .move_messages(&a, "INBOX", &[5], "TRASH")
         .await
         .unwrap();
@@ -496,7 +501,7 @@ async fn resolve_mailbox_errors_name_the_missing_kind() {
 #[tokio::test]
 async fn copy_leaves_the_source_alone() {
     let (s, e, a) = setup();
-    let dest = e
+    let (dest, _) = e
         .copy_messages(&a, "INBOX", &[2, 5], "archive")
         .await
         .unwrap();

@@ -3,11 +3,14 @@
 use anyhow::{Result, anyhow, bail};
 use mail_parser::MessageParser;
 
+use crate::cache::queue::Op as QueuedOp;
+use crate::cache::worker::CommandStatus;
 use crate::compose::{self, Compose};
 use crate::config::Account;
 use crate::engine::Engine;
 use crate::imap::{self, SpecialUse};
 use crate::mail_server::{Connector, FlagOp, MailServer};
+use crate::queued::Mutation;
 use crate::smtp;
 
 /// What happened besides the send itself.
@@ -15,6 +18,9 @@ use crate::smtp;
 pub struct SendReport {
     /// E.g. where the Sent copy went, or why saving it failed.
     pub notes: Vec<String>,
+    /// How filing the Sent copy went: `None` if the account does not save one or it could not
+    /// even be attempted (see `notes`). Queued through the cache when it is enabled.
+    pub sent_copy: Option<Mutation>,
 }
 
 impl<C: Connector> Engine<C> {
@@ -44,28 +50,84 @@ impl<C: Connector> Engine<C> {
 
         let mut report = SendReport::default();
         if account.save_sent {
-            let r = self
-                .with_session(account, None, async |s| {
-                    let sent = imap::find_special(s, SpecialUse::Sent).await?;
-                    s.append(&sent, &["\\Seen".into()], &raw)
-                        .await?;
-                    Ok(sent)
-                })
-                .await;
-            report
-                .notes
-                .push(match r {
-                    Ok(sent) => format!("copy saved to {sent}"),
-                    Err(e) => format!("sent, but saving a copy to Sent failed: {e:#}"),
-                });
+            if self.queued_mode() {
+                // The Sent copy goes through the queue: applied (on its next sync) and
+                // retried until confirmed, even across restarts.
+                let queued = match self
+                    .resolve_destination(account, "sent")
+                    .await
+                {
+                    Ok(sent) => self
+                        .enqueue_op(
+                            account,
+                            QueuedOp::Append {
+                                mailbox: sent.clone(),
+                                flags: vec!["\\Seen".into()],
+                                raw: raw.clone(),
+                            },
+                            self.mutation_wait(),
+                        )
+                        .await
+                        .map(|m| (sent, m)),
+                    Err(e) => Err(e),
+                };
+                report
+                    .notes
+                    .push(match &queued {
+                        Ok((sent, m)) => match &m.status {
+                            CommandStatus::Done => format!("copy saved to {sent}"),
+                            CommandStatus::Queued => format!(
+                                "copy to {sent} queued (command {}); not yet confirmed by the server",
+                                m.commands[0]
+                            ),
+                            CommandStatus::Failed { error } => {
+                                format!("sent, but saving a copy to {sent} failed: {error}")
+                            }
+                        },
+                        Err(e) => format!("sent, but saving a copy to Sent failed: {e:#}"),
+                    });
+                report.sent_copy = queued
+                    .ok()
+                    .map(|(_, m)| m);
+            } else {
+                let r = self
+                    .with_session(account, None, async |s| {
+                        let sent = imap::find_special(s, SpecialUse::Sent).await?;
+                        s.append(&sent, &["\\Seen".into()], &raw)
+                            .await?;
+                        Ok(sent)
+                    })
+                    .await;
+                report
+                    .notes
+                    .push(match &r {
+                        Ok(sent) => format!("copy saved to {sent}"),
+                        Err(e) => format!("sent, but saving a copy to Sent failed: {e:#}"),
+                    });
+                if r.is_ok() {
+                    report.sent_copy = Some(Mutation::direct());
+                }
+            }
         }
         if let Some((mailbox, uid)) = answered {
-            let _ = self
-                .with_session(account, Some(mailbox), async |s| {
-                    s.store_flags(&[uid], FlagOp::Add, &["\\Answered".into()])
-                        .await
+            // Best effort, and not waited for: the send already succeeded.
+            let queued = self
+                .enqueue_for(account, mailbox, None, |uidvalidity| QueuedOp::SetFlags {
+                    mailbox: mailbox.to_owned(),
+                    uidvalidity,
+                    uids: vec![uid],
+                    add: vec!["\\Answered".into()],
+                    remove: vec![],
                 })
                 .await;
+            if !matches!(queued, Ok(Some(_))) {
+                let _ = self
+                    .with_session(account, Some(mailbox), async |s| {
+                        s.store_flags(&[uid], FlagOp::Add, &["\\Answered".into()])
+                            .await
+                    })
+                    .await;
+            }
         }
         Ok(report)
     }

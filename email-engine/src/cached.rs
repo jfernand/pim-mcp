@@ -6,7 +6,7 @@
 //! the server cannot be reached but the mailbox was synced before, the cached data is served
 //! and marked stale. Without a handle every read goes to the server, exactly as before.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
@@ -14,6 +14,7 @@ use anyhow::{Result, anyhow};
 use crate::cache::queue::Queue;
 use crate::cache::search::{LocalCriteria, search_mailbox};
 use crate::cache::sync::{self, SyncOptions};
+use crate::cache::worker::WorkerHandle;
 use crate::cache::{CacheTables, CachedMessage, MailboxState};
 use crate::config::Account;
 use crate::engine::Engine;
@@ -23,13 +24,55 @@ use crate::messages::{
     FetchedMessage, MessagePage, MessageView, Partial, SearchCriteria, summarize,
 };
 
-/// The cache and queue an engine reads through.
+/// The cache and queue an engine reads through, and (once [`Engine::start_worker`] has run)
+/// the worker that mutating operations are queued for.
+///
+/// Build it with [`CacheHandle::new`] and adjust the public settings as needed.
 pub struct CacheHandle {
     pub tables: Arc<dyn CacheTables>,
     pub queue: Arc<Queue>,
     /// A read syncs first if the mailbox's last sync is older than this.
     pub freshness: Duration,
     pub sync: SyncOptions,
+    /// How long a mutating operation waits for the server to confirm its command before
+    /// reporting it `queued` (default [`MUTATION_WAIT`]).
+    pub mutation_wait: Duration,
+    worker: OnceLock<WorkerHandle>,
+}
+
+/// The default [`CacheHandle::mutation_wait`]: 5 s.
+pub const MUTATION_WAIT: Duration = Duration::from_secs(5);
+
+/// The default [`CacheHandle::freshness`]: 60 s.
+pub const FRESHNESS: Duration = Duration::from_secs(60);
+
+impl CacheHandle {
+    /// A handle over `tables` and `queue` with the default freshness (60 s), sync options and
+    /// mutation wait (5 s), and no worker yet.
+    pub fn new(tables: Arc<dyn CacheTables>, queue: Arc<Queue>) -> Self {
+        CacheHandle {
+            tables,
+            queue,
+            freshness: FRESHNESS,
+            sync: SyncOptions::default(),
+            mutation_wait: MUTATION_WAIT,
+            worker: OnceLock::new(),
+        }
+    }
+
+    /// The worker commands are queued for, once one is attached. Without it, mutating
+    /// operations go straight to the server.
+    pub fn worker(&self) -> Option<&WorkerHandle> {
+        self.worker
+            .get()
+    }
+
+    /// Attach the worker (see [`Engine::start_worker`]). Fails if one is already attached.
+    pub fn set_worker(&self, worker: WorkerHandle) -> Result<()> {
+        self.worker
+            .set(worker)
+            .map_err(|_| anyhow!("a command worker is already attached"))
+    }
 }
 
 /// A mailbox's checkpoint after [`Engine::ensure_synced`].
@@ -398,14 +441,13 @@ mod tests {
             },
             server.connector(),
         )
-        .with_cache(CacheHandle {
-            tables: cache.clone(),
-            queue,
-            freshness: Duration::from_secs(60),
-            sync: SyncOptions {
+        .with_cache({
+            let mut h = CacheHandle::new(cache.clone(), queue);
+            h.sync = SyncOptions {
                 clock: now,
                 ..Default::default()
-            },
+            };
+            h
         });
         Setup {
             server,

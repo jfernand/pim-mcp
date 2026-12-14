@@ -1,5 +1,5 @@
 {
-  "instructions": "Read, write, send and organize email across several IMAP/SMTP accounts (iCloud, Gmail, others). Every mail tool takes an optional `account` (id or email); omitted means the first, default account. Messages are identified by mailbox + UID, as returned by list_messages/search_messages. Set up accounts with add_account then login; check with account_status. Each account's settings and how to apply them are returned by list_accounts (e.g. `remove_messages` says whether removing means move_messages to trash or delete_messages); check them before removing messages, and change them with update_account. Sending email and deleting messages act on the user's real mailbox, so confirm recipients and content with the user first.",
+  "instructions": "Read, write, send and organize email across several IMAP/SMTP accounts (iCloud, Gmail, others). Every mail tool takes an optional `account` (id or email); omitted means the first, default account. Messages are identified by mailbox + UID, as returned by list_messages/search_messages. Set up accounts with add_account then login; check with account_status. Each account's settings and how to apply them are returned by list_accounts (e.g. `remove_messages` says whether removing means move_messages to trash or delete_messages); check them before removing messages, and change them with update_account. Sending email and deleting messages act on the user's real mailbox, so confirm recipients and content with the user first. Changes to messages (flags, moves, copies, deletions, the Sent copy of a sent message) apply locally at once and survive restarts, but are done only once the server confirms them: each such result has a `status` of done, failed or queued. A queued change must NOT be reported to the user as done: say it is pending, and check pending_commands later; failed changes also show up there, to retry_command or discard_command.",
   "server": {
     "name": "email-mcp",
     "version": "0.1.0"
@@ -227,6 +227,23 @@
       "name": "add_account"
     },
     {
+      "description": "Show the local cache: per account, each synced mailbox's last sync time, message and unread counts and whether older mail is still being fetched; the command queue's depth; store sizes when known.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account": {
+            "description": "Account id or email address. Omit for all accounts.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "name": "cache_status"
+    },
+    {
       "description": "Copy messages to another mailbox (for Gmail, this adds a label).",
       "inputSchema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -342,6 +359,25 @@
         "type": "object"
       },
       "name": "delete_messages"
+    },
+    {
+      "description": "Drop a queued or failed command from pending_commands without applying it, then resync its mailboxes so the local cache shows the server's state again.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "seq": {
+            "description": "The command's number (`commands` in a tool result, `seq` in pending_commands).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "seq"
+        ],
+        "type": "object"
+      },
+      "name": "discard_command"
     },
     {
       "description": "Forward a message, optionally with a note and its attachments. Set draft_only to save it to Drafts instead of sending.",
@@ -508,6 +544,11 @@
             "minimum": 0,
             "type": "integer"
           },
+          "refresh": {
+            "default": false,
+            "description": "Sync the mailbox with the server first, even if the local cache is fresh.",
+            "type": "boolean"
+          },
           "unread_only": {
             "default": false,
             "description": "Only unread messages.",
@@ -597,6 +638,23 @@
       "name": "move_messages"
     },
     {
+      "description": "List changes (flags, moves, copies, deletions, Sent copies) applied locally but not yet confirmed by the server: pending, in flight, or failed (with the error). A command no longer listed is done.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account": {
+            "description": "Account id or email address. Omit for all accounts.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "name": "pending_commands"
+    },
+    {
       "description": "Read a message: headers, body, and a list of attachments. Does not mark it read unless mark_read is true.",
       "inputSchema": {
         "$defs": {
@@ -649,6 +707,11 @@
               "integer",
               "null"
             ]
+          },
+          "refresh": {
+            "default": false,
+            "description": "Sync the mailbox with the server first, even if the local cache is fresh.",
+            "type": "boolean"
           },
           "uid": {
             "description": "Message UID (from list_messages or search_messages).",
@@ -765,6 +828,25 @@
         "type": "object"
       },
       "name": "reply_to_message"
+    },
+    {
+      "description": "Retry a failed command from pending_commands: it is applied locally again and sent to the server. Returns its status like the tool that queued it.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "seq": {
+            "description": "The command's number (`commands` in a tool result, `seq` in pending_commands).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "seq"
+        ],
+        "type": "object"
+      },
+      "name": "retry_command"
     },
     {
       "description": "Save one or all attachments of a message to a local directory (default: Downloads). Returns the saved paths.",
@@ -943,6 +1025,11 @@
               "null"
             ]
           },
+          "refresh": {
+            "default": false,
+            "description": "Sync the mailbox with the server first, even if the local cache is fresh.",
+            "type": "boolean"
+          },
           "since": {
             "description": "Messages on or after this date (YYYY-MM-DD).",
             "type": [
@@ -1093,6 +1180,28 @@
         "type": "object"
       },
       "name": "set_google_oauth_client"
+    },
+    {
+      "description": "Sync a mailbox with the server now, even if the local cache is fresh. (list_messages, search_messages and read_message also take refresh=true.)",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account": {
+            "description": "Account id or email address. Omit to use the default (first) account.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mailbox": {
+            "default": "INBOX",
+            "description": "Mailbox to sync (default INBOX).",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "sync_mailbox"
     },
     {
       "description": "Change an account's settings or its position in the list (position 0 = default account).",

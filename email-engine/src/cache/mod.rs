@@ -168,4 +168,10 @@ pub trait CacheTables: Send + Sync {
     fn clear_mailbox_except(&self, acct: &str, mbox: &str, keep: Option<u32>) -> Result<()>;
     /// Remove everything stored for the account.
     fn clear_account(&self, acct: &str) -> Result<()>;
+
+    // ---- reporting ----
+    /// Bytes the store occupies on disk, if it can tell (for `cache_status`). `None` by default.
+    fn size_bytes(&self) -> Option<u64> {
+        None
+    }
 }
