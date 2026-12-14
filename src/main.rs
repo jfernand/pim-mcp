@@ -10,7 +10,7 @@ use email_engine::cache::queue::Queue;
 use email_engine::cache::stores::{self, Opened};
 use email_engine::cache::worker::WorkerConfig;
 use email_engine::cached::CacheHandle;
-use email_engine::config::Config;
+use email_engine::config::{CacheConfig, Config};
 use email_engine::{Engine, tls};
 use rmcp::ServiceExt;
 use tracing_subscriber::EnvFilter;
@@ -90,26 +90,50 @@ async fn run() -> anyhow::Result<()> {
 
 /// Load the configuration and, unless the cache is disabled or held by another process, open
 /// the cache and queue, replay pending commands, and start the worker and background sync.
+/// Problems with the cache or queue never stop the server: it runs uncached, as it did before
+/// the cache existed, and says why in the log.
 fn start_engine() -> anyhow::Result<Arc<Engine>> {
     let config = Config::load()?;
     let cache_config = config
         .cache
         .clone();
-    let opened = stores::open_stores(&cache_config)?;
-    let engine = Engine::with_config(config);
-    let Opened::Stores(stores) = opened else {
-        if let Opened::Uncached(why) = opened {
+    let stores = match stores::open_stores(&cache_config) {
+        Opened::Stores(stores) => stores,
+        Opened::Uncached(why) => {
             if cache_config.enabled {
                 tracing::warn!("{why}");
             } else {
                 tracing::info!("{why}");
             }
+            return Ok(Arc::new(Engine::with_config(config)));
         }
-        return Ok(Arc::new(engine));
+        Opened::Unusable(why) => {
+            tracing::error!("{why}");
+            return Ok(Arc::new(Engine::with_config(config)));
+        }
     };
     for note in &stores.notes {
         tracing::warn!("{note}");
     }
+    match start_cached(config.clone(), &cache_config, stores) {
+        Ok(engine) => Ok(engine),
+        Err(e) => {
+            tracing::error!(
+                "could not start the local cache and command queue ({e:#}); running without \
+                 them. Pending changes stay in the queue for the next start"
+            );
+            Ok(Arc::new(Engine::with_config(config)))
+        }
+    }
+}
+
+/// An engine over the opened stores, with its worker and background tasks running. On error
+/// nothing is left running and the stores are released.
+fn start_cached(
+    config: Config,
+    cache_config: &CacheConfig,
+    stores: stores::Stores,
+) -> anyhow::Result<Arc<Engine>> {
     let queue = Arc::new(Queue::open(
         stores
             .queue
@@ -122,7 +146,7 @@ fn start_engine() -> anyhow::Result<Arc<Engine>> {
         queue,
     );
     handle.freshness = Duration::from_secs(cache_config.freshness_secs);
-    let engine = Arc::new(engine.with_cache(handle));
+    let engine = Arc::new(Engine::with_config(config).with_cache(handle));
     engine.start_worker(WorkerConfig::default())?;
     background::spawn_background(
         &engine,
