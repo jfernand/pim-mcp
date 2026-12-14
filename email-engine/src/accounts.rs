@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 
 use crate::config::{
     Account, AuthMethod, GoogleOauthClient, Provider, RemoveBy, SecretStore, SmtpSecurity,
@@ -275,6 +275,15 @@ impl<C: Connector> Engine<C> {
         let index = position
             .unwrap_or(len)
             .min(len);
+        // A removed account of the same id may have left queued commands or cached mail
+        // behind (its cleanup failed): they belong to the old account, never this one.
+        self.drop_cached_account(&account.id)
+            .with_context(|| {
+                format!(
+                    "clearing what a removed account '{}' left in the cache and queue",
+                    account.id
+                )
+            })?;
         cfg.accounts
             .insert(index, account.clone());
         cfg.save()?;
@@ -310,13 +319,14 @@ impl<C: Connector> Engine<C> {
             }
         }
         let position = update.position;
-        let (positioned, auth_changed) = {
+        let (positioned, auth_changed, old) = {
             let mut cfg = self
                 .config
                 .write()
                 .await;
             let idx = cfg.index_of(key)?;
-            let mut a = cfg.accounts[idx].clone();
+            let old = cfg.accounts[idx].clone();
+            let mut a = old.clone();
             let auth_changed = update.apply(&mut a)?;
             cfg.accounts
                 .remove(idx);
@@ -329,7 +339,7 @@ impl<C: Connector> Engine<C> {
             cfg.accounts
                 .insert(index, a.clone());
             cfg.save()?;
-            (Positioned { account: a, index }, auth_changed)
+            (Positioned { account: a, index }, auth_changed, old)
         };
         self.forget(
             &positioned
@@ -337,6 +347,20 @@ impl<C: Connector> Engine<C> {
                 .id,
         )
         .await;
+        if let Some(change) = crate::queued::mail_store_changed(&old, &positioned.account) {
+            // The cache holds the old server's mail, and queued commands name its UIDs.
+            match self.retarget_account(&old.id, &change) {
+                Ok(0) => {}
+                Ok(n) => tracing::warn!(
+                    "account '{}' changed ({change}): {n} queued command(s) marked failed",
+                    old.id
+                ),
+                Err(e) => tracing::warn!(
+                    "account '{}' changed ({change}), but clearing its cache failed: {e:#}",
+                    old.id
+                ),
+            }
+        }
         Ok((positioned, auth_changed))
     }
 
@@ -356,8 +380,16 @@ impl<C: Connector> Engine<C> {
         };
         self.forget(&removed.id)
             .await;
-        // Its queued commands first, then its cache (cache plan, "Lifecycle").
-        self.drop_cached_account(&removed.id)?;
+        // Its queued commands first, then its cache (cache plan, "Lifecycle"). The account
+        // is already gone from the configuration, so a failure here must not keep its
+        // credentials: log it and carry on. add_account clears any leftovers before an
+        // account with the same id can see them.
+        if let Err(e) = self.drop_cached_account(&removed.id) {
+            tracing::warn!(
+                "clearing the cache and queued commands of removed account '{}': {e:#}",
+                removed.id
+            );
+        }
         secrets::delete_all(store, &removed.id).await?;
         Ok(removed)
     }

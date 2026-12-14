@@ -902,6 +902,92 @@ async fn a_second_worker_is_refused() {
     );
 }
 
+// ---------- update_account ----------
+
+#[test]
+fn only_a_new_mail_store_counts_as_a_change() {
+    let old = account();
+    let mut new = old.clone();
+    new.display_name = Some("Me".into());
+    new.smtp_host = "smtp2.example.com".into();
+    assert_eq!(mail_store_changed(&old, &new), None);
+    new.imap_host = "IMAP.example.com".into();
+    assert_eq!(
+        mail_store_changed(&old, &new),
+        None,
+        "hosts are case-insensitive"
+    );
+    new.username = Some("someone-else".into());
+    assert!(
+        mail_store_changed(&old, &new)
+            .unwrap()
+            .contains("username")
+    );
+    let mut new = old.clone();
+    new.imap_host = "imap.elsewhere.example".into();
+    assert!(
+        mail_store_changed(&old, &new)
+            .unwrap()
+            .contains("imap.elsewhere.example")
+    );
+}
+
+#[tokio::test]
+async fn a_new_mail_store_fails_queued_commands_and_clears_the_cache() {
+    let t = setup_with(account(), Arc::new(MemQueue::new()), false);
+    t.list("INBOX")
+        .await;
+    let uidv = t
+        .cache
+        .mailbox_state("me", "INBOX")
+        .unwrap()
+        .unwrap()
+        .uidvalidity;
+    for acct in ["me", "other"] {
+        t.queue
+            .enqueue(
+                acct,
+                Op::Expunge {
+                    mailbox: "INBOX".into(),
+                    uidvalidity: uidv,
+                    uids: vec![1],
+                },
+                &*t.cache,
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        t.engine
+            .retarget_account("me", "IMAP server a -> b")
+            .unwrap(),
+        1
+    );
+    let commands = t
+        .engine
+        .pending_commands(None)
+        .unwrap();
+    assert_eq!(commands.len(), 2, "nothing is dropped");
+    for c in commands {
+        match (
+            c.account
+                .as_str(),
+            &c.state,
+        ) {
+            ("me", State::Failed { error }) => {
+                assert!(error.contains("IMAP server a -> b"), "{error}")
+            }
+            ("other", State::Pending) => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert!(
+        t.cache
+            .mailboxes("me")
+            .unwrap()
+            .is_empty()
+    );
+}
+
 // ---------- remove_account ----------
 
 /// A queue store that records, on every delete, whether the account still had cached

@@ -278,6 +278,64 @@ impl<C: Connector> Engine<C> {
             .clear_account(account_id)
     }
 
+    /// The account `account_id` now reaches a different mail store (see
+    /// [`mail_store_changed`]): its queued commands target the old one, so each live one is
+    /// marked [`State::Failed`] with an error saying so — kept for the user to retry against
+    /// the new server or discard, never silently dropped — and everything cached for it is
+    /// cleared. Returns how many commands were failed.
+    pub(crate) fn retarget_account(&self, account_id: &str, change: &str) -> Result<usize> {
+        let Some(h) = self.cache_handle() else {
+            return Ok(0);
+        };
+        let error = format!(
+            "not run: account '{account_id}' was changed ({change}) after this was queued, so \
+             it was meant for the old server. retry_command sends it to the new one; \
+             discard_command drops it"
+        );
+        let mut failed = 0;
+        for s in h
+            .queue
+            .list(Some(account_id))?
+        {
+            let seq = s
+                .command
+                .seq;
+            let mut current = Some(s);
+            // The worker may change a command concurrently; re-read and try again.
+            for _ in 0..5 {
+                let Some(s) = current.take() else {
+                    break;
+                };
+                if !s
+                    .command
+                    .state
+                    .is_live()
+                {
+                    break;
+                }
+                if h.queue
+                    .update(seq, s.version, |c| {
+                        c.state = State::Failed {
+                            error: error.clone(),
+                        }
+                    })?
+                {
+                    failed += 1;
+                    break;
+                }
+                current = h
+                    .queue
+                    .store()
+                    .get(seq)?;
+            }
+        }
+        // Failed commands are not replayed, so the cleared cache stays clear.
+        h.clear_marks(account_id);
+        h.tables
+            .clear_account(account_id)?;
+        Ok(failed)
+    }
+
     // ---- queue and cache tools ----
 
     /// Queued, in-flight and failed commands in `seq` order; only `account`'s (an account
@@ -541,6 +599,30 @@ impl<C: Connector> Hooks for EngineHooks<C> {
             h.mark_stale(account, mailbox);
         }
     }
+}
+
+/// What about the account changed so that it reaches a different mail store — IMAP host
+/// or port, username, or provider — or `None` if it still reaches the same one. (A new
+/// authentication method or SMTP setting reaches the same mailboxes.)
+pub fn mail_store_changed(old: &Account, new: &Account) -> Option<String> {
+    let mut what = vec![];
+    if !old
+        .imap_host
+        .eq_ignore_ascii_case(&new.imap_host)
+        || old.imap_port != new.imap_port
+    {
+        what.push(format!(
+            "IMAP server {}:{} -> {}:{}",
+            old.imap_host, old.imap_port, new.imap_host, new.imap_port
+        ));
+    }
+    if old.username() != new.username() {
+        what.push(format!("username {} -> {}", old.username(), new.username()));
+    }
+    if old.provider != new.provider {
+        what.push(format!("provider {:?} -> {:?}", old.provider, new.provider));
+    }
+    (!what.is_empty()).then(|| what.join(", "))
 }
 
 /// UTC seconds as an RFC 3339 timestamp (for reporting command and sync times); `None` for 0
