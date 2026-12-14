@@ -10,6 +10,7 @@ use crate::config::{
 };
 use crate::engine::{Engine, LoginState};
 use crate::imap;
+use crate::mail_server::{Connector, MailServer};
 use crate::oauth;
 use crate::secrets::{self, SecretKind};
 use crate::smtp;
@@ -228,7 +229,7 @@ impl AccountUpdate {
     }
 }
 
-impl Engine {
+impl<C: Connector> Engine<C> {
     pub async fn accounts(&self) -> AccountList {
         let cfg = self
             .config
@@ -296,7 +297,10 @@ impl Engine {
                 .account(Some(key))
                 .await?;
             let boxes = self
-                .with_session(&current, None, async |s| imap::list_mailboxes(s).await)
+                .with_session(&current, None, async |s| {
+                    s.list_mailboxes()
+                        .await
+                })
                 .await?;
             if !boxes
                 .iter()
@@ -376,7 +380,10 @@ impl Engine {
                 let pw = password
                     .filter(|p| !p.is_empty())
                     .ok_or_else(|| anyhow!("password is required for this account"))?;
-                let session = imap::connect(&account, &imap::Credential::Password(pw.clone()))
+                let credential = imap::Credential::Password(pw.clone());
+                let session = self
+                    .connector()
+                    .connect(&account, async { Ok(credential) })
                     .await
                     .map_err(|e| {
                         let hint = match account.provider {
@@ -386,7 +393,9 @@ impl Engine {
                         };
                         anyhow!("{e:#}{hint}")
                     })?;
-                imap::logout(session).await;
+                session
+                    .logout()
+                    .await;
                 secrets::set(store, &account.id, SecretKind::Password, pw).await?;
                 Ok((account, LoginStart::LoggedIn))
             }
@@ -527,8 +536,8 @@ impl Engine {
     pub async fn check_connection(&self, account: &Account) -> ConnectionCheck {
         let imap = self
             .with_session(account, None, async |s| {
-                Ok(s.noop()
-                    .await?)
+                s.noop()
+                    .await
             })
             .await
             .map_err(|e| format!("{e:#}"));

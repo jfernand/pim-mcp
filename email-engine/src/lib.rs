@@ -29,6 +29,7 @@ pub mod config;
 mod engine;
 pub mod error;
 pub mod imap;
+pub mod mail_server;
 pub mod mailboxes;
 pub mod messages;
 pub mod oauth;

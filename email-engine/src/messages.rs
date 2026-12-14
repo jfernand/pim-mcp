@@ -3,13 +3,13 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow, bail};
-use futures::TryStreamExt;
 use mail_parser::{MessageParser, MimeHeaders};
 
 use crate::compose::{self, Attachment};
 use crate::config::{Account, Provider};
 use crate::engine::Engine;
 use crate::imap;
+use crate::mail_server::{Connector, FlagOp, MailServer};
 
 /// One line of a message listing.
 #[derive(Debug, Clone)]
@@ -323,7 +323,7 @@ pub fn unique_path(dir: &Path, name: &str) -> PathBuf {
     path
 }
 
-impl Engine {
+impl<C: Connector> Engine<C> {
     /// The newest messages in `mailbox`, skipping `offset`, at most `limit`.
     pub async fn list_messages(
         &self,
@@ -363,14 +363,17 @@ impl Engine {
         limit: usize,
     ) -> Result<MessagePage> {
         self.with_session(account, Some(mailbox), async |s| {
-            let uids = imap::search(s, query).await?;
+            let uids = s
+                .search(query)
+                .await?;
             let total = uids.len();
             let page: Vec<u32> = uids
                 .into_iter()
                 .skip(offset)
                 .take(limit)
                 .collect();
-            let messages = imap::fetch_summaries(s, &page)
+            let messages = s
+                .fetch_summaries(&page)
                 .await?
                 .iter()
                 .map(summarize)
@@ -389,9 +392,12 @@ impl Engine {
         mark_read: bool,
     ) -> Result<FetchedMessage> {
         self.with_session(account, Some(mailbox), async |s| {
-            let (raw, flags) = imap::fetch_raw(s, uid).await?;
+            let (raw, flags) = s
+                .fetch_raw(uid)
+                .await?;
             if mark_read {
-                imap::store_flags(s, &[uid], "+", &["\\Seen".into()]).await?;
+                s.store_flags(&[uid], FlagOp::Add, &["\\Seen".into()])
+                    .await?;
             }
             Ok(FetchedMessage { raw, flags })
         })
@@ -474,8 +480,10 @@ impl Engine {
             .map(|f| normalize_flag(f))
             .collect::<Result<Vec<_>>>()?;
         self.with_session(account, Some(mailbox), async |s| {
-            imap::store_flags(s, uids, "+", &add).await?;
-            imap::store_flags(s, uids, "-", &remove).await
+            s.store_flags(uids, FlagOp::Add, &add)
+                .await?;
+            s.store_flags(uids, FlagOp::Remove, &remove)
+                .await
         })
         .await?;
         Ok((add, remove))
@@ -512,8 +520,8 @@ impl Engine {
             .resolve_mailbox(account, destination)
             .await?;
         self.with_session(account, Some(mailbox), async |s| {
-            Ok(s.uid_copy(imap::uid_set(uids), &dest)
-                .await?)
+            s.copy_uids(uids, &dest)
+                .await
         })
         .await?;
         Ok(dest)
@@ -527,7 +535,8 @@ impl Engine {
         uids: &[u32],
     ) -> Result<()> {
         self.with_session(account, Some(mailbox), async |s| {
-            imap::store_flags(s, uids, "+", &["\\Deleted".into()]).await?;
+            s.store_flags(uids, FlagOp::Add, &["\\Deleted".into()])
+                .await?;
             imap::expunge_uids(s, uids).await
         })
         .await
@@ -545,32 +554,18 @@ impl Engine {
         if account.provider != Provider::Gmail {
             bail!("account '{}' is not a Gmail account", account.id);
         }
-        let quote_all = |ls: &[String]| -> Result<String> {
-            Ok(ls
-                .iter()
-                .map(|l| imap::quote(l))
-                .collect::<Result<Vec<_>>>()?
-                .join(" "))
-        };
-        let add = quote_all(add)?;
-        let remove = quote_all(remove)?;
+        // Reject labels that cannot be quoted before touching the server.
+        for l in add
+            .iter()
+            .chain(remove)
+        {
+            imap::quote(l)?;
+        }
         self.with_session(account, Some(mailbox), async |s| {
-            let set = imap::uid_set(uids);
-            if !add.is_empty() {
-                let _: Vec<_> = s
-                    .uid_store(&set, format!("+X-GM-LABELS.SILENT ({add})"))
-                    .await?
-                    .try_collect()
-                    .await?;
-            }
-            if !remove.is_empty() {
-                let _: Vec<_> = s
-                    .uid_store(&set, format!("-X-GM-LABELS.SILENT ({remove})"))
-                    .await?
-                    .try_collect()
-                    .await?;
-            }
-            Ok(())
+            s.store_gmail_labels(uids, FlagOp::Add, add)
+                .await?;
+            s.store_gmail_labels(uids, FlagOp::Remove, remove)
+                .await
         })
         .await
     }

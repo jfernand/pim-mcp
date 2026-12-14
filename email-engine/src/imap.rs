@@ -12,6 +12,7 @@ use tokio_rustls::client::TlsStream;
 use tokio_rustls::rustls::pki_types::ServerName;
 
 use crate::config::Account;
+use crate::mail_server::{FlagOp, MailServer};
 use crate::oauth::xoauth2_string;
 
 pub type Session = async_imap::Session<TlsStream<TcpStream>>;
@@ -55,7 +56,7 @@ pub async fn connect(account: &Account, cred: &Credential) -> Result<Session> {
 
 /// Log out, but don't wait long: the session is being discarded either way.
 pub async fn logout(mut s: Session) {
-    let _ = tokio::time::timeout(LOGOUT_TIMEOUT, s.logout()).await;
+    let _ = tokio::time::timeout(LOGOUT_TIMEOUT, async_imap::Session::logout(&mut s)).await;
 }
 
 async fn open_session(account: &Account, cred: &Credential) -> Result<Session> {
@@ -94,13 +95,20 @@ async fn open_session(account: &Account, cred: &Credential) -> Result<Session> {
 
 /// One cached IMAP session per account. Sessions are checked with NOOP before
 /// reuse and reopened if the server dropped them.
-#[derive(Default)]
-pub struct Pool {
-    sessions: Mutex<HashMap<String, Arc<Mutex<Option<Session>>>>>,
+pub struct Pool<S = Session> {
+    sessions: Mutex<HashMap<String, Arc<Mutex<Option<S>>>>>,
 }
 
-impl Pool {
-    pub async fn slot(&self, account_id: &str) -> Arc<Mutex<Option<Session>>> {
+impl<S> Default for Pool<S> {
+    fn default() -> Self {
+        Self {
+            sessions: Mutex::default(),
+        }
+    }
+}
+
+impl<S: MailServer> Pool<S> {
+    pub async fn slot(&self, account_id: &str) -> Arc<Mutex<Option<S>>> {
         self.sessions
             .lock()
             .await
@@ -120,7 +128,8 @@ impl Pool {
                 .await
                 .take()
         {
-            logout(s).await;
+            s.logout()
+                .await;
         }
     }
 }
@@ -179,8 +188,10 @@ pub async fn list_mailboxes(s: &mut Session) -> Result<Vec<MailboxInfo>> {
 
 /// Find a special-use mailbox, falling back to common names for servers
 /// that don't advertise SPECIAL-USE attributes.
-pub async fn find_special(s: &mut Session, kind: SpecialUse) -> Result<String> {
-    let boxes = list_mailboxes(s).await?;
+pub async fn find_special<S: MailServer>(s: &mut S, kind: SpecialUse) -> Result<String> {
+    let boxes = s
+        .list_mailboxes()
+        .await?;
     if let Some(b) = boxes
         .iter()
         .find(|b| b.special == Some(kind))
@@ -351,17 +362,19 @@ pub async fn store_flags(s: &mut Session, uids: &[u32], op: &str, flags: &[Strin
     Ok(())
 }
 
-pub async fn move_messages(s: &mut Session, uids: &[u32], to: &str) -> Result<()> {
-    let caps = s
-        .capabilities()
-        .await?;
-    if caps.has_str("MOVE") {
-        s.uid_mv(uid_set(uids), to)
+/// Move `uids` from the selected mailbox to `to`: UID MOVE where the server has MOVE,
+/// otherwise copy, flag `\Deleted` and expunge exactly those UIDs.
+pub async fn move_messages<S: MailServer>(s: &mut S, uids: &[u32], to: &str) -> Result<()> {
+    if s.has_capability("MOVE")
+        .await?
+    {
+        s.move_uids(uids, to)
             .await?;
     } else {
-        s.uid_copy(uid_set(uids), to)
+        s.copy_uids(uids, to)
             .await?;
-        store_flags(s, uids, "+", &["\\Deleted".into()]).await?;
+        s.store_flags(uids, FlagOp::Add, &["\\Deleted".into()])
+            .await?;
         expunge_uids(s, uids).await?;
     }
     Ok(())
@@ -373,38 +386,33 @@ pub async fn move_messages(s: &mut Session, uids: &[u32], to: &str) -> Result<()
 /// other message flagged `\Deleted` (by another client, say), so those are unflagged around
 /// the expunge and flagged again afterwards. If that last step fails, they keep their content
 /// and only lose the flag, which errs on the side of keeping mail.
-pub async fn expunge_uids(s: &mut Session, uids: &[u32]) -> Result<()> {
+pub async fn expunge_uids<S: MailServer>(s: &mut S, uids: &[u32]) -> Result<()> {
     if uids.is_empty() {
         return Ok(());
     }
-    let caps = s
-        .capabilities()
-        .await?;
-    if caps.has_str("UIDPLUS") {
-        let _: Vec<_> = s
-            .uid_expunge(uid_set(uids))
-            .await?
-            .try_collect()
-            .await?;
-        return Ok(());
+    if s.has_capability("UIDPLUS")
+        .await?
+    {
+        return s
+            .expunge_selected(uids)
+            .await;
     }
     let mut others: Vec<u32> = s
-        .uid_search("DELETED")
+        .search("DELETED")
         .await?
         .into_iter()
         .filter(|u| !uids.contains(u))
         .collect();
     others.sort_unstable();
     let deleted = [String::from("\\Deleted")];
-    store_flags(s, &others, "-", &deleted).await?;
-    let expunged: Result<Vec<_>> = async {
-        Ok(s.expunge()
-            .await?
-            .try_collect()
-            .await?)
-    }
-    .await;
-    let restored = store_flags(s, &others, "+", &deleted).await;
+    s.store_flags(&others, FlagOp::Remove, &deleted)
+        .await?;
+    let expunged = s
+        .expunge_all()
+        .await;
+    let restored = s
+        .store_flags(&others, FlagOp::Add, &deleted)
+        .await;
     expunged?;
     restored.with_context(|| {
         format!(

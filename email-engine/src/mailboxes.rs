@@ -5,6 +5,7 @@ use anyhow::{Result, bail};
 use crate::config::Account;
 use crate::engine::Engine;
 use crate::imap::{self, SpecialUse};
+use crate::mail_server::{Connector, MailServer};
 
 #[derive(Debug, Clone)]
 pub struct Mailbox {
@@ -38,7 +39,7 @@ pub fn special_name(name: &str) -> Option<SpecialUse> {
     }
 }
 
-impl Engine {
+impl<C: Connector> Engine<C> {
     /// All mailboxes, with message and unread counts if `with_counts` (one STATUS each).
     pub async fn list_mailboxes(
         &self,
@@ -46,15 +47,17 @@ impl Engine {
         with_counts: bool,
     ) -> Result<Vec<Mailbox>> {
         self.with_session(account, None, async |s| {
-            let boxes = imap::list_mailboxes(s).await?;
+            let boxes = s
+                .list_mailboxes()
+                .await?;
             let mut out = Vec::with_capacity(boxes.len());
             for b in boxes {
                 let counts = if with_counts && b.selectable {
-                    s.status(&b.name, "(MESSAGES UNSEEN)")
+                    s.status(&b.name)
                         .await
                         .ok()
                         .map(|st| MailboxCounts {
-                            messages: st.exists,
+                            messages: st.messages,
                             unread: st.unseen,
                         })
                 } else {
@@ -74,8 +77,8 @@ impl Engine {
 
     pub async fn create_mailbox(&self, account: &Account, name: &str) -> Result<()> {
         self.with_session(account, None, async |s| {
-            Ok(s.create(name)
-                .await?)
+            s.create_mailbox(name)
+                .await
         })
         .await
     }
@@ -86,8 +89,8 @@ impl Engine {
             bail!("refusing to delete INBOX");
         }
         self.with_session(account, None, async |s| {
-            Ok(s.delete(name)
-                .await?)
+            s.delete_mailbox(name)
+                .await
         })
         .await
     }
@@ -99,8 +102,8 @@ impl Engine {
         new_name: &str,
     ) -> Result<()> {
         self.with_session(account, None, async |s| {
-            Ok(s.rename(name, new_name)
-                .await?)
+            s.rename_mailbox(name, new_name)
+                .await
         })
         .await
     }
@@ -118,7 +121,9 @@ impl Engine {
             return Ok(t.clone());
         }
         self.with_session(account, None, async |s| {
-            let boxes = imap::list_mailboxes(s).await?;
+            let boxes = s
+                .list_mailboxes()
+                .await?;
             if let Some(b) = boxes
                 .iter()
                 .find(|b| b.name == name)

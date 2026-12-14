@@ -7,7 +7,8 @@ use tokio::time::timeout;
 
 use crate::config::{Account, AuthMethod, Config, GoogleOauthClient, SecretStore};
 use crate::error::SetupNeeded;
-use crate::imap::{self, Credential, Pool, Session};
+use crate::imap::{self, Credential, Pool};
+use crate::mail_server::{Connector, ImapConnector, MailServer};
 use crate::oauth::{self, AccessToken};
 use crate::secrets::{self, SecretKind};
 
@@ -30,12 +31,21 @@ pub enum LoginState {
 
 /// The mail engine: configured accounts, their credentials, and one cached IMAP session per
 /// account. Every operation takes an account key (id or email; `None` = the default account).
-#[derive(Default)]
-pub struct Engine {
+///
+/// Sessions come from the [`Connector`] `C`: real IMAP servers by default, or an in-memory
+/// fake in tests (see [`Engine::with_connector`]).
+pub struct Engine<C: Connector = ImapConnector> {
     pub(crate) config: RwLock<Config>,
-    pool: Pool,
+    pool: Pool<C::Server>,
+    connector: C,
     tokens: Mutex<HashMap<String, AccessToken>>,
     pub(crate) logins: Mutex<HashMap<String, LoginState>>,
+}
+
+impl Default for Engine {
+    fn default() -> Self {
+        Self::with_config(Config::default())
+    }
 }
 
 impl Engine {
@@ -46,10 +56,25 @@ impl Engine {
 
     /// An engine over an in-memory configuration, for tests and embedding.
     pub fn with_config(config: Config) -> Self {
+        Self::with_connector(config, ImapConnector)
+    }
+}
+
+impl<C: Connector> Engine<C> {
+    /// An engine over an in-memory configuration whose sessions come from `connector`.
+    pub fn with_connector(config: Config, connector: C) -> Self {
         Self {
             config: RwLock::new(config),
-            ..Default::default()
+            pool: Pool::default(),
+            connector,
+            tokens: Mutex::default(),
+            logins: Mutex::default(),
         }
+    }
+
+    /// The connector sessions are opened with.
+    pub fn connector(&self) -> &C {
+        &self.connector
     }
 
     /// The account `key` names (id or email), or the default account for `None`.
@@ -149,7 +174,7 @@ impl Engine {
         f: F,
     ) -> Result<T>
     where
-        F: for<'s> AsyncFnOnce(&'s mut Session) -> Result<T>,
+        F: for<'s> AsyncFnOnce(&'s mut C::Server) -> Result<T>,
     {
         let slot = self
             .pool
@@ -166,16 +191,17 @@ impl Engine {
         if !alive {
             // A stalled session is simply dropped; logging out of it could stall too.
             guard.take();
-            let cred = self
-                .credential(account)
-                .await?;
-            *guard = Some(imap::connect(account, &cred).await?);
+            *guard = Some(
+                self.connector
+                    .connect(account, self.credential(account))
+                    .await?,
+            );
         }
         let session = guard
             .as_mut()
             .expect("session was just checked or opened");
         if let Some(mb) = mailbox {
-            match timeout(imap::COMMAND_TIMEOUT, session.select(mb)).await {
+            match timeout(imap::COMMAND_TIMEOUT, session.select(mb, false)).await {
                 Ok(Ok(_)) => {}
                 Ok(Err(e)) => bail!("could not open mailbox '{mb}': {e}"),
                 Err(_) => {
@@ -201,7 +227,8 @@ impl Engine {
         if result.is_err() {
             // The connection may be in an unknown state after an error; start fresh next time.
             if let Some(s) = guard.take() {
-                imap::logout(s).await;
+                s.logout()
+                    .await;
             }
         }
         result
