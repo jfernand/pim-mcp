@@ -223,10 +223,6 @@ impl<C: Connector> Engine<C> {
         }
     }
 
-    /// After changing `mailbox` on the server directly (not through the queue): drop the
-    /// `removed` UIDs (expunged there) from the cache and mark the mailbox stale, so the next
-    /// read syncs it. Without this a direct delete stays visible — and readable — from the
-    /// cache until the freshness interval runs out. A no-op without a cache.
     /// Drop everything cached for `mailbox` and the mailboxes under it, after it was deleted or
     /// renamed on the server. Children are recognised by either common hierarchy delimiter.
     /// Failures are logged: the cache is a view, and a later sync of the name finds it gone.
@@ -262,6 +258,10 @@ impl<C: Connector> Engine<C> {
         }
     }
 
+    /// After changing `mailbox` on the server directly (not through the queue): drop the
+    /// `removed` UIDs (expunged there) from the cache and mark the mailbox stale, so the next
+    /// read syncs it. Without this a direct delete stays visible — and readable — from the
+    /// cache until the freshness interval runs out. A no-op without a cache.
     pub(crate) fn note_direct_change(&self, account: &Account, mailbox: &str, removed: &[u32]) {
         let Some(h) = self.cache_handle() else {
             return;
