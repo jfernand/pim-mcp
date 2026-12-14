@@ -15,6 +15,8 @@ include = ["/src", "/tests", "/README.md", "/LICENSE-APACHE", "/LICENSE-MIT"]
 # JSON Schema derives on the account setting enums, for front ends (such as
 # email-mcp) that expose them as typed tool parameters.
 schema = ["dep:schemars"]
+# The in-memory fake IMAP server (`email_engine::fake`), for other crates' tests.
+test-util = []
 
 [dependencies]
 anyhow = "1.0.104"
@@ -41,4 +43,4 @@ webpki-root-certs = "1.0.10"
 
 [dev-dependencies]
 tempfile = "3.27.0"
-tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "test-util"] }
