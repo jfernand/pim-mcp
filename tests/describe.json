@@ -1,0 +1,1303 @@
+{
+  "instructions": "Read, write, send and organize email across several IMAP/SMTP accounts (iCloud, Gmail, others). Every mail tool takes an optional `account` (id or email); omitted means the first, default account. Messages are identified by mailbox + UID, as returned by list_messages/search_messages. Set up accounts with add_account then login; check with account_status. Each account's settings and how to apply them are returned by list_accounts (e.g. `remove_messages` says whether removing means move_messages to trash or delete_messages); check them before removing messages, and change them with update_account. Sending email and deleting messages act on the user's real mailbox, so confirm recipients and content with the user first.",
+  "server": {
+    "name": "email-mcp",
+    "version": "0.1.0"
+  },
+  "tools": [
+    {
+      "description": "Show whether accounts are logged in, any pending OAuth sign-in, and optionally test IMAP/SMTP connectivity.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account": {
+            "description": "Account id or email. Omit for all accounts.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "test_connection": {
+            "default": false,
+            "description": "Also connect to IMAP and SMTP to verify the credentials work.",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "name": "account_status"
+    },
+    {
+      "description": "Add an email account. Server settings are filled in automatically for iCloud (me.com/mac.com/icloud.com) and Gmail. iCloud requires an app-specific password (appleid.apple.com → Sign-In and Security → App-Specific Passwords). Gmail can use an app password (auth=password) or OAuth (auth=oauth2, requires set_google_oauth_client). Pass `password` to log in immediately, or call `login` afterwards.",
+      "inputSchema": {
+        "$defs": {
+          "AuthMethod": {
+            "oneOf": [
+              {
+                "const": "password",
+                "description": "Username + password (for iCloud and Gmail this must be an app-specific password).",
+                "type": "string"
+              },
+              {
+                "const": "oauth2",
+                "description": "OAuth2 (XOAUTH2). Currently supported for Gmail only.",
+                "type": "string"
+              }
+            ]
+          },
+          "Provider": {
+            "description": "Well-known providers; each fills in server defaults for its accounts.",
+            "oneOf": [
+              {
+                "const": "icloud",
+                "description": "iCloud Mail (me.com, mac.com, icloud.com). Requires an app-specific password.",
+                "type": "string"
+              },
+              {
+                "const": "gmail",
+                "description": "Gmail / Google Workspace. Supports OAuth2 or an app password.",
+                "type": "string"
+              },
+              {
+                "const": "custom",
+                "description": "Any other IMAP/SMTP server; hosts and ports must be given.",
+                "type": "string"
+              }
+            ]
+          },
+          "RemoveBy": {
+            "description": "What delete_messages does by default.",
+            "oneOf": [
+              {
+                "const": "move_to_trash",
+                "description": "Move messages to the Trash mailbox; they can be recovered from there.",
+                "type": "string"
+              },
+              {
+                "const": "delete",
+                "description": "Delete messages permanently (expunge). They cannot be recovered.",
+                "type": "string"
+              }
+            ]
+          },
+          "SmtpSecurity": {
+            "oneOf": [
+              {
+                "const": "tls",
+                "description": "Implicit TLS (usually port 465).",
+                "type": "string"
+              },
+              {
+                "const": "starttls",
+                "description": "STARTTLS upgrade (usually port 587).",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "auth": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/AuthMethod"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Authentication method. Defaults to password (an app-specific password for iCloud/Gmail)."
+          },
+          "display_name": {
+            "description": "Name shown in the From header.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "email": {
+            "description": "Email address of the account.",
+            "type": "string"
+          },
+          "id": {
+            "description": "Short id used to refer to the account (letters, digits, '-', '_'). Defaults to the part before '@'.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "imap_host": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "imap_port": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "password": {
+            "description": "Password to store and verify immediately (same as calling login afterwards).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "position": {
+            "description": "0-based position in the account list; 0 makes it the default. Defaults to the end.",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "provider": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Provider"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Provider; guessed from the email domain when omitted (me.com/icloud.com → icloud, gmail.com → gmail)."
+          },
+          "remove_by": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RemoveBy"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "How to remove messages from this account: move_to_trash (recoverable) or delete (permanent).\nThis is guidance returned by list_accounts; the tools themselves never apply it."
+          },
+          "save_sent": {
+            "description": "Save a copy of sent mail to the Sent mailbox (defaults per provider).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "smtp_host": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "smtp_port": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "smtp_security": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/SmtpSecurity"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "username": {
+            "description": "Login name if different from the email address.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "email"
+        ],
+        "type": "object"
+      },
+      "name": "add_account"
+    },
+    {
+      "description": "Copy messages to another mailbox (for Gmail, this adds a label).",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account": {
+            "description": "Account id or email address. Omit to use the default (first) account.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "destination": {
+            "description": "Destination mailbox. Special names \"archive\", \"trash\", \"junk\" resolve to the account's folders.",
+            "type": "string"
+          },
+          "mailbox": {
+            "default": "INBOX",
+            "type": "string"
+          },
+          "uids": {
+            "items": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "uids",
+          "destination"
+        ],
+        "type": "object"
+      },
+      "name": "copy_messages"
+    },
+    {
+      "description": "Create a mailbox (folder). Use the server's hierarchy delimiter (usually '/') for nesting.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account": {
+            "description": "Account id or email address. Omit to use the default (first) account.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "Mailbox name, e.g. \"Archive/2026\".",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "name": "create_mailbox"
+    },
+    {
+      "description": "Delete a mailbox (folder) and all messages in it.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account": {
+            "description": "Account id or email address. Omit to use the default (first) account.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "Mailbox name, e.g. \"Archive/2026\".",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "name": "delete_mailbox"
+    },
+    {
+      "description": "Permanently delete messages (\\Deleted + expunge); they cannot be recovered. Before removing messages, follow the account's `remove_messages` guidance from list_accounts: if it says to move them to trash, call move_messages instead, unless the user explicitly asks to delete permanently.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account": {
+            "description": "Account id or email address. Omit to use the default (first) account.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mailbox": {
+            "default": "INBOX",
+            "type": "string"
+          },
+          "uids": {
+            "items": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "uids"
+        ],
+        "type": "object"
+      },
+      "name": "delete_messages"
+    },
+    {
+      "description": "Forward a message, optionally with a note and its attachments. Set draft_only to save it to Drafts instead of sending.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account": {
+            "description": "Account id or email address. Omit to use the default (first) account.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "body": {
+            "default": "",
+            "description": "Text to put above the forwarded message.",
+            "type": "string"
+          },
+          "cc": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "draft_only": {
+            "default": false,
+            "description": "Save as a draft instead of sending.",
+            "type": "boolean"
+          },
+          "include_attachments": {
+            "default": true,
+            "description": "Include the original's attachments (default true).",
+            "type": "boolean"
+          },
+          "mailbox": {
+            "default": "INBOX",
+            "type": "string"
+          },
+          "to": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "uid": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "uid",
+          "to"
+        ],
+        "type": "object"
+      },
+      "name": "forward_message"
+    },
+    {
+      "description": "Gmail only: add or remove labels on messages without moving them.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account": {
+            "description": "Account id or email address (must be a Gmail account). Omit for the default account.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "add": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "mailbox": {
+            "default": "INBOX",
+            "type": "string"
+          },
+          "remove": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "uids": {
+            "items": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "uids"
+        ],
+        "type": "object"
+      },
+      "name": "gmail_labels"
+    },
+    {
+      "description": "List configured email accounts. The first account is the default used when a tool's `account` is omitted.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "list_accounts"
+    },
+    {
+      "description": "List mailboxes (folders; Gmail labels appear as mailboxes) with their special use (sent, drafts, trash, junk, archive).",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account": {
+            "description": "Account id or email address. Omit to use the default (first) account.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "with_counts": {
+            "default": false,
+            "description": "Include total/unread counts (one extra request per mailbox).",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "name": "list_mailboxes"
+    },
+    {
+      "description": "List the newest messages in a mailbox (headers only). Returns UIDs to use with read_message and other tools.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account": {
+            "description": "Account id or email address. Omit to use the default (first) account.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "limit": {
+            "default": 20,
+            "description": "Maximum number of messages to return, newest first (default 20).",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mailbox": {
+            "default": "INBOX",
+            "description": "Mailbox to list (default INBOX).",
+            "type": "string"
+          },
+          "offset": {
+            "default": 0,
+            "description": "Number of newest messages to skip, for paging.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unread_only": {
+            "default": false,
+            "description": "Only unread messages.",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "name": "list_messages"
+    },
+    {
+      "description": "Log in to an account. For password accounts, pass the (app-specific) password; it is verified against IMAP and then stored in the OS keyring. For Gmail OAuth accounts, this returns a Google sign-in URL (and tries to open it in the browser); finish signing in there, then check account_status.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account": {
+            "description": "Account id or email address.",
+            "type": "string"
+          },
+          "password": {
+            "description": "For password accounts: the (app-specific) password. Ignored for OAuth accounts.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "account"
+        ],
+        "type": "object"
+      },
+      "name": "login"
+    },
+    {
+      "description": "Log out of an account: closes connections and deletes its stored password/tokens. The account stays configured.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account": {
+            "description": "Account id or email address.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "account"
+        ],
+        "type": "object"
+      },
+      "name": "logout"
+    },
+    {
+      "description": "Move messages to another mailbox. Destination may be a mailbox name or one of: archive, trash, junk.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account": {
+            "description": "Account id or email address. Omit to use the default (first) account.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "destination": {
+            "description": "Destination mailbox. Special names \"archive\", \"trash\", \"junk\" resolve to the account's folders.",
+            "type": "string"
+          },
+          "mailbox": {
+            "default": "INBOX",
+            "type": "string"
+          },
+          "uids": {
+            "items": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "uids",
+          "destination"
+        ],
+        "type": "object"
+      },
+      "name": "move_messages"
+    },
+    {
+      "description": "Read a message: headers, body, and a list of attachments. Does not mark it read unless mark_read is true.",
+      "inputSchema": {
+        "$defs": {
+          "BodyFormat": {
+            "oneOf": [
+              {
+                "const": "text",
+                "description": "Plain text (HTML converted to text if there is no text part).",
+                "type": "string"
+              },
+              {
+                "const": "html",
+                "description": "The HTML part, if any.",
+                "type": "string"
+              },
+              {
+                "const": "raw",
+                "description": "The full raw RFC 5322 source.",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account": {
+            "description": "Account id or email address. Omit to use the default (first) account.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "format": {
+            "$ref": "#/$defs/BodyFormat"
+          },
+          "mailbox": {
+            "default": "INBOX",
+            "type": "string"
+          },
+          "mark_read": {
+            "default": false,
+            "description": "Mark the message as read.",
+            "type": "boolean"
+          },
+          "max_chars": {
+            "description": "Truncate the body to this many characters (default 20000).",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "uid": {
+            "description": "Message UID (from list_messages or search_messages).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "uid"
+        ],
+        "type": "object"
+      },
+      "name": "read_message"
+    },
+    {
+      "description": "Remove an account and delete its stored credentials. Does not touch any mail on the server.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account": {
+            "description": "Account id or email address.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "account"
+        ],
+        "type": "object"
+      },
+      "name": "remove_account"
+    },
+    {
+      "description": "Rename a mailbox (folder).",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account": {
+            "description": "Account id or email address. Omit to use the default (first) account.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "new_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "new_name"
+        ],
+        "type": "object"
+      },
+      "name": "rename_mailbox"
+    },
+    {
+      "description": "Reply to a message (threaded, with the original quoted). Set draft_only to save it to Drafts instead of sending.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account": {
+            "description": "Account id or email address. Omit to use the default (first) account.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "attachments": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "body": {
+            "description": "Reply text; the original is quoted below it.",
+            "type": "string"
+          },
+          "draft_only": {
+            "default": false,
+            "description": "Save as a draft instead of sending.",
+            "type": "boolean"
+          },
+          "html": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mailbox": {
+            "default": "INBOX",
+            "type": "string"
+          },
+          "reply_all": {
+            "default": false,
+            "description": "Reply to all recipients, not just the sender.",
+            "type": "boolean"
+          },
+          "uid": {
+            "description": "UID of the message being replied to.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "uid",
+          "body"
+        ],
+        "type": "object"
+      },
+      "name": "reply_to_message"
+    },
+    {
+      "description": "Save one or all attachments of a message to a local directory (default: Downloads). Returns the saved paths.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account": {
+            "description": "Account id or email address. Omit to use the default (first) account.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "directory": {
+            "description": "Directory to save into (default: the Downloads folder).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "index": {
+            "description": "1-based attachment index as shown by read_message. Omit to save all attachments.",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "mailbox": {
+            "default": "INBOX",
+            "type": "string"
+          },
+          "uid": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "uid"
+        ],
+        "type": "object"
+      },
+      "name": "save_attachment"
+    },
+    {
+      "description": "Save a draft to the Drafts mailbox, or replace an existing draft by passing replace_uid. Read drafts with list_messages(mailbox=\"drafts\").",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account": {
+            "description": "Account id or email address. Omit to use the default (first) account.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "attachments": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "bcc": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "body": {
+            "default": "",
+            "type": "string"
+          },
+          "cc": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "html": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "replace_uid": {
+            "description": "UID of an existing draft (in the Drafts mailbox) to replace with this content.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "subject": {
+            "default": "",
+            "type": "string"
+          },
+          "to": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "name": "save_draft"
+    },
+    {
+      "description": "Search a mailbox. All given criteria are combined with AND. Results are newest first.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account": {
+            "description": "Account id or email address. Omit to use the default (first) account.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "before": {
+            "description": "Messages before this date (YYYY-MM-DD).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "body": {
+            "description": "Matches in the body only.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "flagged": {
+            "description": "true = only flagged/starred, false = only unflagged.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "from": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "gmail_query": {
+            "description": "Gmail accounts only: a Gmail search query, e.g. \"has:attachment from:bob newer_than:7d\".",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "limit": {
+            "default": 20,
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mailbox": {
+            "default": "INBOX",
+            "description": "Mailbox to search (default INBOX). For Gmail, \"[Gmail]/All Mail\" searches everything.",
+            "type": "string"
+          },
+          "raw": {
+            "description": "Raw IMAP SEARCH criteria, ANDed with the other filters.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "since": {
+            "description": "Messages on or after this date (YYYY-MM-DD).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "subject": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "text": {
+            "description": "Matches anywhere in headers or body.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "to": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "unread": {
+            "description": "true = only unread, false = only read.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "name": "search_messages"
+    },
+    {
+      "description": "Send an existing draft from the Drafts mailbox, then remove the draft.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account": {
+            "description": "Account id or email address. Omit to use the default (first) account.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "uid": {
+            "description": "UID of the draft in the Drafts mailbox.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "uid"
+        ],
+        "type": "object"
+      },
+      "name": "send_draft"
+    },
+    {
+      "description": "Compose and send a new email.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account": {
+            "description": "Account id or email address. Omit to use the default (first) account.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "attachments": {
+            "default": [],
+            "description": "Local file paths to attach.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "bcc": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "body": {
+            "description": "Plain-text body.",
+            "type": "string"
+          },
+          "cc": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "html": {
+            "description": "Optional HTML alternative body.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "subject": {
+            "type": "string"
+          },
+          "to": {
+            "description": "Recipients, e.g. \"bob@example.com\" or \"Bob <bob@example.com>\".",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "to",
+          "subject",
+          "body"
+        ],
+        "type": "object"
+      },
+      "name": "send_email"
+    },
+    {
+      "description": "Configure the Google OAuth client used for Gmail accounts with auth=oauth2. Create it in Google Cloud Console: enable the Gmail API, configure the OAuth consent screen (add yourself as a test user), then create an OAuth client ID of type 'Desktop app'.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "client_id": {
+            "description": "OAuth client id of a Google Cloud \"Desktop app\" client.",
+            "type": "string"
+          },
+          "client_secret": {
+            "description": "The matching client secret.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "client_id",
+          "client_secret"
+        ],
+        "type": "object"
+      },
+      "name": "set_google_oauth_client"
+    },
+    {
+      "description": "Change an account's settings or its position in the list (position 0 = default account).",
+      "inputSchema": {
+        "$defs": {
+          "AuthMethod": {
+            "oneOf": [
+              {
+                "const": "password",
+                "description": "Username + password (for iCloud and Gmail this must be an app-specific password).",
+                "type": "string"
+              },
+              {
+                "const": "oauth2",
+                "description": "OAuth2 (XOAUTH2). Currently supported for Gmail only.",
+                "type": "string"
+              }
+            ]
+          },
+          "RemoveBy": {
+            "description": "What delete_messages does by default.",
+            "oneOf": [
+              {
+                "const": "move_to_trash",
+                "description": "Move messages to the Trash mailbox; they can be recovered from there.",
+                "type": "string"
+              },
+              {
+                "const": "delete",
+                "description": "Delete messages permanently (expunge). They cannot be recovered.",
+                "type": "string"
+              }
+            ]
+          },
+          "SmtpSecurity": {
+            "oneOf": [
+              {
+                "const": "tls",
+                "description": "Implicit TLS (usually port 465).",
+                "type": "string"
+              },
+              {
+                "const": "starttls",
+                "description": "STARTTLS upgrade (usually port 587).",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account": {
+            "description": "Account id or email address.",
+            "type": "string"
+          },
+          "auth": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/AuthMethod"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "display_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "imap_host": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "imap_port": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "position": {
+            "description": "New 0-based position in the account list; 0 makes it the default.",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "remove_by": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RemoveBy"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "How to remove messages from this account: move_to_trash (recoverable) or delete (permanent).\nThis is guidance returned by list_accounts; the tools themselves never apply it."
+          },
+          "save_sent": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "smtp_host": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "smtp_port": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "smtp_security": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/SmtpSecurity"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "trash_mailbox": {
+            "description": "Mailbox that \"trash\" refers to, instead of the one the server marks as Trash.\nMust already exist. Empty string reverts to the server's choice.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "username": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "account"
+        ],
+        "type": "object"
+      },
+      "name": "update_account"
+    },
+    {
+      "description": "Add or remove flags on messages: seen (read), flagged (starred), answered, draft, or custom keywords. E.g. mark unread with remove=[\"seen\"].",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account": {
+            "description": "Account id or email address. Omit to use the default (first) account.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "add": {
+            "default": [],
+            "description": "Flags to set: \"seen\" (read), \"flagged\" (starred), \"answered\", \"draft\", or any custom keyword.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "mailbox": {
+            "default": "INBOX",
+            "type": "string"
+          },
+          "remove": {
+            "default": [],
+            "description": "Flags to clear, same names as `add`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "uids": {
+            "items": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "uids"
+        ],
+        "type": "object"
+      },
+      "name": "update_flags"
+    }
+  ]
+}
