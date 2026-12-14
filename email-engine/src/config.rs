@@ -112,15 +112,78 @@ pub struct Config {
     /// Ordered list; the first account is the default.
     #[serde(default, rename = "account")]
     pub accounts: Vec<Account>,
+    /// The local message cache and command queue.
+    #[serde(default)]
+    pub cache: CacheConfig,
+}
+
+/// The `[cache]` section.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CacheConfig {
+    /// Serve reads from a local cache and queue changes. When off, every tool talks to the
+    /// server directly.
+    pub enabled: bool,
+    /// A read syncs the mailbox first if its last sync is older than this.
+    pub freshness_secs: u64,
+}
+
+impl Default for CacheConfig {
+    fn default() -> Self {
+        CacheConfig {
+            enabled: true,
+            freshness_secs: 60,
+        }
+    }
+}
+
+/// The message cache's directory: `$EMAIL_MCP_CACHE_DIR`, or the platform cache directory
+/// (`~/.cache/email-mcp/cache` on Linux). It holds a view that can be rebuilt, so it belongs
+/// where the platform expects disposable data.
+pub fn cache_dir() -> Result<PathBuf> {
+    if let Ok(dir) = std::env::var("EMAIL_MCP_CACHE_DIR") {
+        return Ok(PathBuf::from(dir));
+    }
+    Ok(project_dirs()?
+        .cache_dir()
+        .join("cache"))
+}
+
+/// The command queue's directory: `$EMAIL_MCP_DATA_DIR/queue`, or the platform data
+/// directory (`~/.local/share/email-mcp/queue` on Linux). Pending changes must not be lost,
+/// so the queue does not live under the cache directory.
+pub fn queue_dir() -> Result<PathBuf> {
+    if let Ok(dir) = std::env::var("EMAIL_MCP_DATA_DIR") {
+        return Ok(PathBuf::from(dir).join("queue"));
+    }
+    Ok(project_dirs()?
+        .data_dir()
+        .join("queue"))
+}
+
+fn project_dirs() -> Result<directories::ProjectDirs> {
+    directories::ProjectDirs::from("", "", "email-mcp")
+        .ok_or_else(|| anyhow!("could not determine the user's directories"))
+}
+
+/// Create `dir` (and its parents) and make it private to the user (0700 on Unix): cached
+/// and queued mail is stored in plain text.
+pub fn ensure_private_dir(dir: &std::path::Path) -> Result<()> {
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("restricting {}", dir.display()))?;
+    }
+    Ok(())
 }
 
 pub fn config_dir() -> Result<PathBuf> {
     if let Ok(dir) = std::env::var("EMAIL_MCP_CONFIG_DIR") {
         return Ok(PathBuf::from(dir));
     }
-    let dirs = directories::ProjectDirs::from("", "", "email-mcp")
-        .ok_or_else(|| anyhow!("could not determine a config directory"))?;
-    Ok(dirs
+    Ok(project_dirs()?
         .config_dir()
         .to_path_buf())
 }
@@ -274,6 +337,11 @@ mod tests {
             "#,
         )
         .unwrap();
+        assert_eq!(cfg.cache, CacheConfig::default());
+        assert!(
+            cfg.cache
+                .enabled
+        );
         let a = &cfg.accounts[0];
         assert_eq!(a.remove_by, RemoveBy::MoveToTrash);
         assert_eq!(a.trash_mailbox, None);
@@ -283,5 +351,63 @@ mod tests {
                 .unwrap()
                 .contains("trash_mailbox")
         );
+    }
+
+    #[test]
+    fn cache_section_round_trips_and_fills_defaults() {
+        let cfg: Config = toml::from_str("[cache]\nfreshness_secs = 300\n").unwrap();
+        assert_eq!(
+            cfg.cache,
+            CacheConfig {
+                enabled: true,
+                freshness_secs: 300,
+            }
+        );
+        let mut cfg = cfg;
+        cfg.accounts
+            .push(
+                toml::from_str::<Config>(ACCOUNT)
+                    .unwrap()
+                    .accounts[0]
+                    .clone(),
+            );
+        let back: Config = toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
+        assert_eq!(back.cache, cfg.cache);
+        assert_eq!(
+            back.accounts
+                .len(),
+            1
+        );
+    }
+
+    const ACCOUNT: &str = r#"
+        [[account]]
+        id = "me"
+        email = "me@me.com"
+        provider = "icloud"
+        auth = "password"
+        imap_host = "imap.mail.me.com"
+        imap_port = 993
+        smtp_host = "smtp.mail.me.com"
+        smtp_port = 587
+        smtp_security = "starttls"
+        save_sent = true
+    "#;
+
+    #[cfg(unix)]
+    #[test]
+    fn private_dirs_are_0700() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp
+            .path()
+            .join("a/b");
+        ensure_private_dir(&dir).unwrap();
+        ensure_private_dir(&dir).unwrap();
+        let mode = std::fs::metadata(&dir)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
     }
 }
