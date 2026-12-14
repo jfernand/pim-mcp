@@ -28,15 +28,34 @@ use crate::imap::MailboxInfo;
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MailboxState {
     pub uidvalidity: u32,
-    /// The server's UIDNEXT at the last sync: every UID below it has been fetched.
+    /// The server's UIDNEXT at the last sync: every message with a UID below it — and at or
+    /// above [`backfill_below`](Self::backfill_below) — has been fetched.
     pub uidnext: u32,
     /// The server's HIGHESTMODSEQ at the last sync (CONDSTORE servers only).
     pub highest_modseq: Option<u64>,
-    /// Number of messages after the last sync, and how many of them are unread.
+    /// Number of messages in the cache after the last sync (pending commands applied), and
+    /// how many of them are unread. While a backfill is pending these cover only the fetched
+    /// part of the mailbox.
     pub exists: u32,
     pub unread: u32,
     /// UTC seconds of the last completed sync.
     pub last_sync: i64,
+    /// The server's EXISTS when the last sync selected the mailbox. With an unchanged UIDNEXT
+    /// it proves nothing was expunged since, so a sync can skip `UID SEARCH ALL`.
+    #[serde(default)]
+    pub server_exists: u32,
+    /// Messages with a UID below this may not have been fetched yet: a first sync fetched only
+    /// the newest window and later syncs backfill the rest, newest first. 0 when none are
+    /// missing. Whatever is cached below it is still kept current (flags, expunges).
+    #[serde(default)]
+    pub backfill_below: u32,
+}
+
+impl MailboxState {
+    /// Whether older messages are still to be fetched.
+    pub fn backfill_pending(&self) -> bool {
+        self.backfill_below > 0
+    }
 }
 
 /// The cached LIST of an account's mailboxes.
