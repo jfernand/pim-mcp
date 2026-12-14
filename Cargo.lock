@@ -712,6 +712,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "toml",
+ "tracing",
  "url",
  "webpki-root-certs",
  "yabiir-tables",
@@ -728,6 +729,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tracing",
  "tracing-subscriber",
 ]
 

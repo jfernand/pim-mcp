@@ -723,3 +723,23 @@ fn disk_cache_timings() {
         size / 1024
     );
 }
+
+#[test]
+fn stores_report_their_size() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = DiskCache::open(
+        &tmp.path()
+            .join("c"),
+    )
+    .unwrap();
+    let queue = DiskQueue::open(
+        &tmp.path()
+            .join("q"),
+    )
+    .unwrap();
+    assert!(
+        CacheTables::size_bytes(&cache).unwrap() > 0,
+        "the schema record"
+    );
+    assert!(QueueStore::size_bytes(&queue).unwrap() > 0);
+}

@@ -29,6 +29,7 @@
 //! ```
 
 pub mod accounts;
+pub mod background;
 pub mod cache;
 pub mod cached;
 pub mod compose;

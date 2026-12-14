@@ -40,6 +40,13 @@ pub struct CacheHandle {
     worker: OnceLock<WorkerHandle>,
 }
 
+/// A mailbox's first sync fetches only its newest this many messages, so it fits well
+/// inside one call's deadline however large the mailbox is; older ones backfill.
+pub const INITIAL_WINDOW: usize = 1000;
+
+/// Older messages fetched per later sync while a backfill is pending (newest first).
+pub const BACKFILL_PER_SYNC: usize = 2000;
+
 /// The default [`CacheHandle::mutation_wait`]: 5 s.
 pub const MUTATION_WAIT: Duration = Duration::from_secs(5);
 
@@ -54,7 +61,11 @@ impl CacheHandle {
             tables,
             queue,
             freshness: FRESHNESS,
-            sync: SyncOptions::default(),
+            sync: SyncOptions {
+                max_initial: Some(INITIAL_WINDOW),
+                backfill: Some(BACKFILL_PER_SYNC),
+                ..Default::default()
+            },
             mutation_wait: MUTATION_WAIT,
             worker: OnceLock::new(),
         }
@@ -137,8 +148,10 @@ impl<C: Connector> Engine<C> {
         }
     }
 
-    /// A listing from the cache, or `None` when the engine has no cache or the mailbox is
-    /// only partly fetched (a backfill is pending), in which case the caller asks the server.
+    /// A listing from the cache, or `None` when the engine has no cache, or the mailbox is
+    /// only partly fetched (a backfill is pending) and the page reaches below what is cached,
+    /// in which case the caller asks the server. The newest pages of a large mailbox are
+    /// served from the first, windowed sync while older messages backfill.
     pub(crate) async fn cached_list(
         &self,
         account: &Account,
@@ -153,15 +166,44 @@ impl<C: Connector> Engine<C> {
         let synced = self
             .ensure_synced(account, mailbox, false)
             .await?;
+        let uidv = synced
+            .state
+            .uidvalidity;
         if synced
             .state
             .backfill_pending()
         {
-            return Ok(None);
+            // Every UID at or above backfill_below is cached; the newest pages lie there.
+            let below = synced
+                .state
+                .backfill_below;
+            let complete = h
+                .tables
+                .uids(&account.id, mailbox, uidv)?
+                .into_iter()
+                .filter(|&u| u >= below)
+                .count();
+            if unread_only || offset.saturating_add(limit) > complete {
+                return Ok(None);
+            }
+            let page: Vec<CachedMessage> = h
+                .tables
+                .page(&account.id, mailbox, uidv, None, offset + limit)?
+                .into_iter()
+                .skip(offset)
+                .collect();
+            return Ok(Some(MessagePage {
+                total: synced
+                    .state
+                    .server_exists as usize,
+                messages: page
+                    .iter()
+                    .map(summary_of)
+                    .collect(),
+                stale: synced.stale,
+                partial: None,
+            }));
         }
-        let uidv = synced
-            .state
-            .uidvalidity;
         let (total, page) = if unread_only {
             let unread: Vec<CachedMessage> = h
                 .tables
@@ -423,6 +465,13 @@ mod tests {
     }
 
     fn setup() -> Setup {
+        setup_with(SyncOptions {
+            clock: now,
+            ..Default::default()
+        })
+    }
+
+    fn setup_with(sync: SyncOptions) -> Setup {
         let server = FakeServer::new();
         for (from, subject, body) in [
             ("Alice <alice@example.com>", "Lunch", "Pizza at noon"),
@@ -443,10 +492,7 @@ mod tests {
         )
         .with_cache({
             let mut h = CacheHandle::new(cache.clone(), queue);
-            h.sync = SyncOptions {
-                clock: now,
-                ..Default::default()
-            };
+            h.sync = sync;
             h
         });
         Setup {
@@ -495,6 +541,45 @@ mod tests {
                     .count(Op::FetchSummaries),
             0,
             "fresh: no server reads"
+        );
+    }
+
+    #[tokio::test]
+    async fn newest_pages_come_from_the_window_while_older_ones_backfill() {
+        let t = setup_with(SyncOptions {
+            clock: now,
+            max_initial: Some(2),
+            backfill: Some(0),
+            ..Default::default()
+        });
+        let page = t
+            .engine
+            .list_messages(&t.account, "INBOX", false, 0, 2)
+            .await
+            .unwrap();
+        assert_eq!(uids(&page), vec![3, 2]);
+        assert_eq!(page.total, 3, "the server's count, not the window's");
+        assert_eq!(
+            t.server
+                .count(Op::FetchRaw),
+            0
+        );
+        t.server
+            .clear_calls();
+        let page = t
+            .engine
+            .list_messages(&t.account, "INBOX", false, 0, 3)
+            .await
+            .unwrap();
+        assert_eq!(
+            uids(&page),
+            vec![3, 2, 1],
+            "past the window: from the server"
+        );
+        assert_eq!(
+            t.server
+                .count(Op::Search),
+            1
         );
     }
 

@@ -410,6 +410,10 @@ impl DiskCache {
 /// must not be seen half-done (`put_message`, `put_body`, `remove_messages`, `put_flags`) are
 /// single atomic batches.
 impl CacheTables for DiskCache {
+    fn size_bytes(&self) -> Option<u64> {
+        dir_size(self.dir())
+    }
+
     fn mailbox_state(&self, acct: &str, mbox: &str) -> Result<Option<MailboxState>> {
         Ok(self
             .db
@@ -753,6 +757,10 @@ impl DiskQueue {
 }
 
 impl QueueStore for DiskQueue {
+    fn size_bytes(&self) -> Option<u64> {
+        dir_size(self.dir())
+    }
+
     fn seq_high_water(&self) -> Result<u64> {
         Ok(self
             .db
@@ -885,4 +893,19 @@ impl QueueStore for DiskQueue {
             .table(&COMMANDS)?
             .delete(&seq)?)
     }
+}
+
+/// Total size of the regular files directly in `dir`.
+fn dir_size(dir: &Path) -> Option<u64> {
+    let mut total = 0;
+    for entry in std::fs::read_dir(dir).ok()? {
+        let meta = entry
+            .ok()?
+            .metadata()
+            .ok()?;
+        if meta.is_file() {
+            total += meta.len();
+        }
+    }
+    Some(total)
 }

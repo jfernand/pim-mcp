@@ -3,6 +3,14 @@ mod server;
 
 use std::sync::Arc;
 
+use std::time::Duration;
+
+use email_engine::background::{self, BackgroundOptions};
+use email_engine::cache::queue::Queue;
+use email_engine::cache::stores::{self, Opened};
+use email_engine::cache::worker::WorkerConfig;
+use email_engine::cached::CacheHandle;
+use email_engine::config::Config;
 use email_engine::{Engine, tls};
 use rmcp::ServiceExt;
 use tracing_subscriber::EnvFilter;
@@ -70,7 +78,7 @@ async fn run() -> anyhow::Result<()> {
         .init();
     tls::init();
 
-    let engine = Engine::load()?;
+    let engine = start_engine()?;
     let service = server::EmailServer::new(engine)
         .serve(rmcp::transport::stdio_pipes())
         .await?;
@@ -78,4 +86,49 @@ async fn run() -> anyhow::Result<()> {
         .waiting()
         .await?;
     Ok(())
+}
+
+/// Load the configuration and, unless the cache is disabled or held by another process, open
+/// the cache and queue, replay pending commands, and start the worker and background sync.
+fn start_engine() -> anyhow::Result<Arc<Engine>> {
+    let config = Config::load()?;
+    let cache_config = config
+        .cache
+        .clone();
+    let opened = stores::open_stores(&cache_config)?;
+    let engine = Engine::with_config(config);
+    let Opened::Stores(stores) = opened else {
+        if let Opened::Uncached(why) = opened {
+            if cache_config.enabled {
+                tracing::warn!("{why}");
+            } else {
+                tracing::info!("{why}");
+            }
+        }
+        return Ok(Arc::new(engine));
+    };
+    for note in &stores.notes {
+        tracing::warn!("{note}");
+    }
+    let queue = Arc::new(Queue::open(
+        stores
+            .queue
+            .clone(),
+    )?);
+    let mut handle = CacheHandle::new(
+        stores
+            .cache
+            .clone(),
+        queue,
+    );
+    handle.freshness = Duration::from_secs(cache_config.freshness_secs);
+    let engine = Arc::new(engine.with_cache(handle));
+    engine.start_worker(WorkerConfig::default())?;
+    background::spawn_background(
+        &engine,
+        stores.cache,
+        stores.queue,
+        BackgroundOptions::default(),
+    );
+    Ok(engine)
 }
