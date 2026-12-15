@@ -30,6 +30,9 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 const SCRIPT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Deadline for LOGOUT; the connection is being discarded either way.
 const LOGOUT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long to wait, after the OK to STARTTLS, for a server that sends its capabilities
+/// before the handshake instead of after it (see [`Session::handshake`]).
+const EARLY_CAPABILITIES_WAIT: Duration = Duration::from_millis(750);
 /// The largest literal accepted from the server. Servers cap scripts far lower.
 const MAX_LITERAL: usize = 16 << 20;
 /// The most bytes buffered for one response line, literals included.
@@ -97,9 +100,9 @@ pub fn parse_line(buf: &[u8]) -> Result<Option<(Vec<Token>, usize)>> {
                             i += 1;
                             break;
                         }
-                        Some(b'\r' | b'\n') => {
-                            bail!("malformed response: line break in a quoted string")
-                        }
+                        // RFC 5804 forbids line breaks in quoted strings, but servers use
+                        // them in multi-line error messages (Purelymail's do); a quoted
+                        // string ends only at its closing quote, so they are kept as text.
                         Some(&c) => {
                             s.push(c);
                             i += 1;
@@ -248,10 +251,22 @@ pub fn status_line(toks: &[Token]) -> Result<Option<StatusLine>> {
         });
         rest = &rest[end + 1..];
     }
+    // RFC 5804 allows one quoted string here; some servers send bare words instead
+    // (`OK Authenticated`). Either way it is human-readable text, kept as it came.
     let text = match rest {
         [] => None,
         [Token::Str(s)] => Some(s.clone()),
-        _ => bail!("malformed response: unexpected text after {word}"),
+        words => Some(
+            words
+                .iter()
+                .map(|t| match t {
+                    Token::Atom(a) | Token::Str(a) => a.as_str(),
+                    Token::Open => "(",
+                    Token::Close => ")",
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
+        ),
     };
     Ok(Some((status, code, text)))
 }
@@ -380,6 +395,30 @@ impl Conn {
             }
             self.buf
                 .extend_from_slice(&chunk[..n]);
+        }
+    }
+
+    /// Read whatever arrives within `wait` into the buffer. Whether anything did.
+    async fn fill_within(&mut self, wait: Duration) -> Result<bool> {
+        let mut chunk = [0u8; 16 << 10];
+        // A read on a socket is cancel-safe: on timeout nothing has been consumed.
+        match tokio::time::timeout(
+            wait,
+            self.io
+                .read(&mut chunk),
+        )
+        .await
+        {
+            Err(_) => Ok(false),
+            Ok(r) => {
+                let n = r.context("reading from the ManageSieve server")?;
+                if n == 0 {
+                    bail!("the ManageSieve server closed the connection");
+                }
+                self.buf
+                    .extend_from_slice(&chunk[..n]);
+                Ok(true)
+            }
         }
     }
 
@@ -612,21 +651,47 @@ impl SieveClient {
                 conn.read_response()
                     .await?
                     .ok("STARTTLS")?;
-                if !conn
+                // RFC 5804 2.2 has the server re-issue its capabilities after the handshake.
+                // Some servers (Purelymail's Apache ManageSieve) send them in plaintext right
+                // after this OK instead, and nothing once TLS is up. Such early data is
+                // unauthenticated, so it is read past and discarded, and the capabilities
+                // are asked for over TLS.
+                let early = !conn
                     .buf
                     .is_empty()
-                {
-                    bail!("the ManageSieve server sent data ahead of the TLS handshake");
+                    || conn
+                        .fill_within(EARLY_CAPABILITIES_WAIT)
+                        .await?;
+                if early {
+                    tokio::time::timeout(COMMAND_TIMEOUT, conn.read_response())
+                        .await
+                        .map_err(|_| {
+                            anyhow!("timed out reading the ManageSieve server's early capabilities")
+                        })??
+                        .ok("STARTTLS")?;
+                    if !conn
+                        .buf
+                        .is_empty()
+                    {
+                        bail!("the ManageSieve server sent data ahead of the TLS handshake");
+                    }
                 }
                 let tls = TlsConnector::from(crate::tls::client_config())
                     .connect(ServerName::try_from(host.to_owned())?, conn.io)
                     .await
                     .with_context(|| format!("TLS handshake with {host}:{port}"))?;
                 conn = Conn::new(Box::new(tls));
-                // RFC 5804 2.2: the server re-issues its capabilities after the handshake.
-                let again = conn
-                    .read_response()
-                    .await?
+                if early {
+                    conn.write(b"CAPABILITY\r\n")
+                        .await?;
+                }
+                let again = tokio::time::timeout(COMMAND_TIMEOUT, conn.read_response())
+                    .await
+                    .map_err(|_| {
+                        anyhow!(
+                            "timed out waiting for the ManageSieve server's capabilities over TLS"
+                        )
+                    })??
                     .ok("STARTTLS")?;
                 caps = Capabilities::parse(&again.data)?;
             }

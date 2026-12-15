@@ -77,12 +77,28 @@ fn every_prefix_of_a_line_is_incomplete() {
 
 #[test]
 fn malformed_input_is_an_error() {
-    assert!(parse_line(b"\"a\rb\"\r\n").is_err());
+    // A line break inside a quoted string is kept (see parse_line), not an error.
+    assert_eq!(
+        parse_line(b"\"a\rb\"\r\n")
+            .unwrap()
+            .map(|(t, _)| t),
+        Some(vec![Token::Str("a\rb".into())])
+    );
     assert!(parse_line(b"OK\rX").is_err());
     assert!(parse_line(b"{x}\r\n").is_err());
     assert!(parse_line(b"{3}X").is_err());
     assert!(parse_line(b"\"\xff\"\r\n").is_err());
     assert!(parse_line(b"{99999999999}\r\n").is_err());
+}
+
+#[test]
+fn bare_words_after_a_status_are_its_text() {
+    let (s, code, text) = status_line(&line("OK Authentication successful\r\n"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(s, Status::Ok);
+    assert_eq!(code, None);
+    assert_eq!(text.as_deref(), Some("Authentication successful"));
 }
 
 #[test]
@@ -129,7 +145,19 @@ fn status_lines_carry_code_and_text() {
     // A script called "OK" is data, not a status.
     assert_eq!(status_line(&line("\"OK\" ACTIVE\r\n")).unwrap(), None);
     assert!(status_line(&line("OK (WARNINGS\r\n")).is_err());
-    assert!(status_line(&line("OK \"a\" \"b\"\r\n")).is_err());
+    assert_eq!(
+        status_line(&line("OK \"a\" \"b\"\r\n")).unwrap(),
+        Some((Status::Ok, None, Some("a b".into())))
+    );
+    // A multi-line message in a quoted string, as Purelymail sends for an invalid script.
+    assert_eq!(
+        status_line(&line("NO \"line 1: error\r\nexpected '}'\"\r\n")).unwrap(),
+        Some((
+            Status::No,
+            None,
+            Some("line 1: error\r\nexpected '}'".into())
+        ))
+    );
 }
 
 #[test]
