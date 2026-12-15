@@ -10,7 +10,7 @@ env:
 
 defaults:
   run:
-    working-directory: email-mcp
+    working-directory: pim-mcp
 
 jobs:
   fmt:
@@ -19,9 +19,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          path: email-mcp
-      # email-engine depends on yabiir-tables by path (../../yabiir), as on a
-      # developer machine: check yabiir out beside email-mcp.
+          path: pim-mcp
+      # pim-mail depends on yabiir-tables by path (../../yabiir), as on a
+      # developer machine: check yabiir out beside pim-mcp.
       - uses: actions/checkout@v7
         with:
           repository: jfernand/yabiir
@@ -37,9 +37,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          path: email-mcp
-      # email-engine depends on yabiir-tables by path (../../yabiir), as on a
-      # developer machine: check yabiir out beside email-mcp.
+          path: pim-mcp
+      # pim-mail depends on yabiir-tables by path (../../yabiir), as on a
+      # developer machine: check yabiir out beside pim-mcp.
       - uses: actions/checkout@v7
         with:
           repository: jfernand/yabiir
@@ -49,11 +49,12 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: email-mcp
+          workspaces: pim-mcp
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      # email-engine's `schema` feature (schemars derives) is on when
-      # email-mcp builds it; check the library alone, without it, too.
-      - run: cargo clippy -p email-engine --all-targets -- -D warnings
+      # pim-mail's `schema` feature (schemars derives) is on when
+      # pim-mcp builds it; check the library alone, without it, too.
+      - run: cargo clippy -p pim-mail --all-targets -- -D warnings
+      - run: cargo clippy -p pim-commons --all-targets -- -D warnings
 
   test:
     name: test (${{ matrix.os }})
@@ -65,9 +66,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          path: email-mcp
-      # email-engine depends on yabiir-tables by path (../../yabiir), as on a
-      # developer machine: check yabiir out beside email-mcp.
+          path: pim-mcp
+      # pim-mail depends on yabiir-tables by path (../../yabiir), as on a
+      # developer machine: check yabiir out beside pim-mcp.
       - uses: actions/checkout@v7
         with:
           repository: jfernand/yabiir
@@ -75,7 +76,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: email-mcp
+          workspaces: pim-mcp
       - run: cargo build --workspace --all-targets
       # Includes tests/describe_snapshot.rs: the tool schemas must match
       # the committed tests/describe.json.
@@ -88,9 +89,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          path: email-mcp
-      # email-engine depends on yabiir-tables by path (../../yabiir), as on a
-      # developer machine: check yabiir out beside email-mcp.
+          path: pim-mcp
+      # pim-mail depends on yabiir-tables by path (../../yabiir), as on a
+      # developer machine: check yabiir out beside pim-mcp.
       - uses: actions/checkout@v7
         with:
           repository: jfernand/yabiir
@@ -99,7 +100,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.89
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: email-mcp
+          workspaces: pim-mcp
       # --locked: build exactly the committed Cargo.lock, so a newer
       # dependency release cannot raise the MSRV behind our back.
       - run: cargo check --workspace --all-targets --locked

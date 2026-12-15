@@ -5,31 +5,31 @@ use std::sync::Arc;
 
 use std::time::Duration;
 
-use email_engine::background::{self, BackgroundOptions};
-use email_engine::cache::queue::Queue;
-use email_engine::cache::stores::{self, Opened};
-use email_engine::cache::worker::WorkerConfig;
-use email_engine::cached::CacheHandle;
-use email_engine::config::{CacheConfig, Config};
-use email_engine::{Engine, tls};
+use pim_mail::background::{self, BackgroundOptions};
+use pim_mail::cache::queue::Queue;
+use pim_mail::cache::stores::{self, Opened};
+use pim_mail::cache::worker::WorkerConfig;
+use pim_mail::cached::CacheHandle;
+use pim_mail::config::{CacheConfig, Config};
+use pim_mail::{Engine, tls};
 use rmcp::ServiceExt;
 use tracing_subscriber::EnvFilter;
 
-const USAGE: &str = "usage: email-mcp               serve MCP over stdio
-       email-mcp --describe    print the server instructions and every tool, for review
-       email-mcp --describe --json   the same, as JSON";
+const USAGE: &str = "usage: pim-mcp               serve MCP over stdio
+       pim-mcp --describe    print the server instructions and every tool, for review
+       pim-mcp --describe --json   the same, as JSON";
 
 fn main() -> anyhow::Result<()> {
     // Every thread that polls engine futures, the main one included, gets a large stack: a
     // hostile message's deeply nested BODYSTRUCTURE would otherwise overflow it (see
-    // email_engine::RECOMMENDED_STACK_SIZE).
+    // pim_mail::RECOMMENDED_STACK_SIZE).
     std::thread::Builder::new()
-        .name("email-mcp".into())
-        .stack_size(email_engine::RECOMMENDED_STACK_SIZE)
+        .name("pim-mcp".into())
+        .stack_size(pim_mail::RECOMMENDED_STACK_SIZE)
         .spawn(|| {
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
-                .thread_stack_size(email_engine::RECOMMENDED_STACK_SIZE)
+                .thread_stack_size(pim_mail::RECOMMENDED_STACK_SIZE)
                 .build()?
                 .block_on(run())
         })?

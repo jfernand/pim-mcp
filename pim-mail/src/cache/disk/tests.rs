@@ -658,7 +658,7 @@ async fn a_sync_into_the_disk_cache_matches_the_reference() {
 
 // ---- micro-benchmark ----
 
-/// `cargo test --release -p email-engine disk_cache_timings -- --ignored --nocapture`
+/// `cargo test --release -p pim-mail disk_cache_timings -- --ignored --nocapture`
 #[test]
 #[ignore = "a timing run, not a test"]
 fn disk_cache_timings() {

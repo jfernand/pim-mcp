@@ -1,4 +1,5 @@
-//! One trust store for every TLS connection we make (IMAP, SMTP, OAuth).
+//! One trust store for every TLS connection the PIM crates make (IMAP, SMTP, ManageSieve,
+//! CalDAV, CardDAV, OAuth).
 //!
 //! We use Mozilla's root list from `webpki-root-certs` (>= 1.0.10, which removed
 //! the compromised "emSign ECC Root CA - G3") rather than the OS store, so a stale
@@ -30,12 +31,15 @@ pub fn roots() -> impl Iterator<Item = &'static CertificateDer<'static>> {
         .filter(|c| !is_distrusted(c.as_ref()))
 }
 
-fn root_store() -> RootCertStore {
+/// A rustls root store holding [`roots`].
+pub fn root_store() -> RootCertStore {
     let mut store = RootCertStore::empty();
     store.add_parsable_certificates(roots().cloned());
     store
 }
 
+/// The rustls client configuration for raw TLS connections (IMAP, ManageSieve), shared
+/// process-wide.
 pub fn client_config() -> Arc<rustls::ClientConfig> {
     static CONFIG: LazyLock<Arc<rustls::ClientConfig>> = LazyLock::new(|| {
         Arc::new(
@@ -53,6 +57,7 @@ pub fn init() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
+/// An HTTP client that trusts only [`roots`], with 30 s connect and 60 s request timeouts.
 pub fn http_client() -> anyhow::Result<reqwest::Client> {
     let certs = roots()
         .map(|c| reqwest::Certificate::from_der(c.as_ref()))
@@ -62,18 +67,6 @@ pub fn http_client() -> anyhow::Result<reqwest::Client> {
         .connect_timeout(std::time::Duration::from_secs(30))
         .timeout(std::time::Duration::from_secs(60))
         .build()?)
-}
-
-pub fn smtp_tls_parameters(
-    domain: &str,
-) -> anyhow::Result<lettre::transport::smtp::client::TlsParameters> {
-    use lettre::transport::smtp::client::{Certificate, CertificateStore, TlsParameters};
-    let mut builder =
-        TlsParameters::builder(domain.to_owned()).certificate_store(CertificateStore::None);
-    for c in roots() {
-        builder = builder.add_root_certificate(Certificate::from_der(c.to_vec())?);
-    }
-    Ok(builder.build_rustls()?)
 }
 
 #[cfg(test)]
@@ -160,50 +153,5 @@ mod tests {
                 String::from_utf8_lossy(name)
             );
         }
-    }
-
-    /// Real handshakes (no login) with every endpoint the presets use, through the
-    /// same TLS setup the app uses. Needs network: `cargo test -- --ignored`.
-    #[tokio::test]
-    #[ignore = "needs network"]
-    async fn provider_endpoints_verify_with_our_roots() {
-        use lettre::{AsyncSmtpTransport, Tokio1Executor, transport::smtp::client::Tls};
-        init();
-        for host in ["imap.mail.me.com", "imap.gmail.com"] {
-            let tcp = tokio::net::TcpStream::connect((host, 993))
-                .await
-                .unwrap();
-            tokio_rustls::TlsConnector::from(client_config())
-                .connect(rustls::pki_types::ServerName::try_from(host).unwrap(), tcp)
-                .await
-                .unwrap_or_else(|e| panic!("{host}: {e}"));
-        }
-        for (host, port, tls) in [
-            (
-                "smtp.mail.me.com",
-                587,
-                Tls::Required(smtp_tls_parameters("smtp.mail.me.com").unwrap()),
-            ),
-            (
-                "smtp.gmail.com",
-                465,
-                Tls::Wrapper(smtp_tls_parameters("smtp.gmail.com").unwrap()),
-            ),
-        ] {
-            let ok = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(host)
-                .port(port)
-                .tls(tls)
-                .build::<Tokio1Executor>()
-                .test_connection()
-                .await
-                .unwrap_or_else(|e| panic!("{host}: {e}"));
-            assert!(ok, "{host}");
-        }
-        http_client()
-            .unwrap()
-            .get("https://oauth2.googleapis.com/")
-            .send()
-            .await
-            .expect("oauth2.googleapis.com");
     }
 }

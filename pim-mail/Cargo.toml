@@ -1,21 +1,22 @@
 [package]
-name = "email-engine"
+name = "pim-mail"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Multi-account email engine: accounts, credentials, IMAP, SMTP and composing, for iCloud, Gmail and other servers"
+description = "Multi-account email engine for iCloud, Gmail and other IMAP/SMTP servers: reading, searching, organizing, sending, an offline cache with a durable change queue, and Sieve filters"
 license.workspace = true
 readme = "README.md"
 repository.workspace = true
-keywords = ["email", "imap", "smtp", "gmail", "icloud"]
+documentation = "https://docs.rs/pim-mail"
+keywords = ["email", "imap", "smtp", "sieve", "pim"]
 categories = ["email"]
-include = ["/src", "/tests", "/README.md", "/LICENSE-APACHE", "/LICENSE-MIT"]
+include = ["/src", "/README.md", "/LICENSE-APACHE", "/LICENSE-MIT"]
 
 [features]
 # JSON Schema derives on the account setting enums, for front ends (such as
-# email-mcp) that expose them as typed tool parameters.
-schema = ["dep:schemars"]
-# The in-memory fake IMAP server (`email_engine::fake`), for other crates' tests.
+# pim-mcp) that expose them as typed tool parameters.
+schema = ["dep:schemars", "pim-commons/schema"]
+# The in-memory fake IMAP server (`pim_mail::fake`), for other crates' tests.
 test-util = []
 
 [dependencies]
@@ -26,9 +27,9 @@ chrono = "0.4.45"
 directories = "6.0.0"
 futures = "0.3.34"
 html2text = "0.17.4"
-keyring = "4.2.0"
 lettre = { version = "0.11.23", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls-tls", "hostname"] }
 mail-parser = "0.11.9"
+pim-commons = { path = "../pim-commons", version = "0.1.0" }
 rand = "0.10.3"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "form"] }
 schemars = { version = "1.2.3", optional = true }
@@ -40,7 +41,7 @@ tracing = "0.1.44"
 tokio-rustls = "0.26.6"
 toml = "1.1.8"
 url = "2.5.8"
-yabiir-tables = { path = "../../yabiir/crates/yabiir-tables", features = ["json", "postcard", "lz4"] }
+yabiir-tables = { path = "../../yabiir/crates/yabiir-tables", version = "0.1.0", features = ["json", "postcard", "lz4"] }
 webpki-root-certs = "1.0.10"
 
 [dev-dependencies]

@@ -1,4 +1,4 @@
-//! `email-mcp --describe`: print the server instructions and every tool's
+//! `pim-mcp --describe`: print the server instructions and every tool's
 //! description and parameters, so what the agent sees can be reviewed by a human.
 
 use std::fmt::Write;
@@ -239,7 +239,7 @@ mod tests {
     use std::sync::Arc;
 
     fn server() -> EmailServer {
-        EmailServer::new(Arc::new(email_engine::Engine::default()))
+        EmailServer::new(Arc::new(pim_mail::Engine::default()))
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! The server instructions and tool schemas are the interface an agent
 //! sees: any change to them must be deliberate. This compares
-//! `email-mcp --describe --json` with the committed snapshot.
+//! `pim-mcp --describe --json` with the committed snapshot.
 //!
 //! After an intended change, regenerate it with
 //! `UPDATE_DESCRIBE_SNAPSHOT=1 cargo test --test describe_snapshot`.
@@ -10,10 +10,10 @@ use std::process::Command;
 
 #[test]
 fn describe_matches_snapshot() {
-    let out = Command::new(env!("CARGO_BIN_EXE_email-mcp"))
+    let out = Command::new(env!("CARGO_BIN_EXE_pim-mcp"))
         .args(["--describe", "--json"])
         .output()
-        .expect("run email-mcp --describe --json");
+        .expect("run pim-mcp --describe --json");
     assert!(
         out.status
             .success(),

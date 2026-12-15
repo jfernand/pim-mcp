@@ -111,17 +111,6 @@ pub struct GoogleOauthClient {
     pub client_secret: String,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "lowercase")]
-pub enum SecretStore {
-    /// OS keyring (Secret Service on Linux, Keychain on macOS).
-    #[default]
-    Keyring,
-    /// A 0600-permission JSON file next to the config. Use only if no keyring is available.
-    File,
-}
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
@@ -156,56 +145,22 @@ impl Default for CacheConfig {
     }
 }
 
-/// The message cache's directory: `$EMAIL_MCP_CACHE_DIR`, or the platform cache directory
-/// (`~/.cache/email-mcp/cache` on Linux). It holds a view that can be rebuilt, so it belongs
+/// The message cache's directory: `cache` under [`pim_commons::paths::cache_dir`]
+/// (`~/.cache/pim-mcp/cache` on Linux). It holds a view that can be rebuilt, so it belongs
 /// where the platform expects disposable data.
 pub fn cache_dir() -> Result<PathBuf> {
-    if let Ok(dir) = std::env::var("EMAIL_MCP_CACHE_DIR") {
-        return Ok(PathBuf::from(dir));
-    }
-    Ok(project_dirs()?
-        .cache_dir()
-        .join("cache"))
+    Ok(pim_commons::paths::cache_dir()?.join("cache"))
 }
 
-/// The command queue's directory: `$EMAIL_MCP_DATA_DIR/queue`, or the platform data
-/// directory (`~/.local/share/email-mcp/queue` on Linux). Pending changes must not be lost,
-/// so the queue does not live under the cache directory.
+/// The command queue's directory: `queue` under [`pim_commons::paths::data_dir`]
+/// (`~/.local/share/pim-mcp/queue` on Linux). Pending changes must not be lost, so the
+/// queue does not live under the cache directory.
 pub fn queue_dir() -> Result<PathBuf> {
-    if let Ok(dir) = std::env::var("EMAIL_MCP_DATA_DIR") {
-        return Ok(PathBuf::from(dir).join("queue"));
-    }
-    Ok(project_dirs()?
-        .data_dir()
-        .join("queue"))
+    Ok(pim_commons::paths::data_dir()?.join("queue"))
 }
 
-fn project_dirs() -> Result<directories::ProjectDirs> {
-    directories::ProjectDirs::from("", "", "email-mcp")
-        .ok_or_else(|| anyhow!("could not determine the user's directories"))
-}
-
-/// Create `dir` (and its parents) and make it private to the user (0700 on Unix): cached
-/// and queued mail is stored in plain text.
-pub fn ensure_private_dir(dir: &std::path::Path) -> Result<()> {
-    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-            .with_context(|| format!("restricting {}", dir.display()))?;
-    }
-    Ok(())
-}
-
-pub fn config_dir() -> Result<PathBuf> {
-    if let Ok(dir) = std::env::var("EMAIL_MCP_CONFIG_DIR") {
-        return Ok(PathBuf::from(dir));
-    }
-    Ok(project_dirs()?
-        .config_dir()
-        .to_path_buf())
-}
+pub use pim_commons::paths::{config_dir, ensure_private_dir};
+pub use pim_commons::secrets::SecretStore;
 
 impl Config {
     fn path() -> Result<PathBuf> {

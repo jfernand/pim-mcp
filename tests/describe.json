@@ -1,7 +1,7 @@
 {
   "instructions": "Read, write, send and organize email across several IMAP/SMTP accounts (iCloud, Gmail, others). Every mail tool takes an optional `account` (id or email); omitted means the first, default account. Messages are identified by mailbox + UID, as returned by list_messages/search_messages. Set up accounts with add_account then login; check with account_status. Each account's settings and how to apply them are returned by list_accounts (e.g. `remove_messages` says whether removing means move_messages to trash or delete_messages); check them before removing messages, and change them with update_account. Sending email and deleting messages act on the user's real mailbox, so confirm recipients and content with the user first. Changes to messages (flags, moves, copies, deletions, the Sent copy of a sent message) apply locally at once and survive restarts, but are done only once the server confirms them: each such result has a `status` of done, failed or queued. A queued change must NOT be reported to the user as done: say it is pending, and check pending_commands later; failed changes also show up there, to retry_command or discard_command. Server-side filters (Sieve scripts, run by the server on incoming mail) are managed with list_sieve_scripts, get_sieve_script, put_sieve_script, activate_sieve_script and delete_sieve_script, on password accounts whose server offers ManageSieve.",
   "server": {
-    "name": "email-mcp",
+    "name": "pim-mcp",
     "version": "0.1.0"
   },
   "tools": [

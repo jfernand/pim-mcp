@@ -7,7 +7,9 @@
 //! over ManageSieve ([`filters`]). The lower layers — IMAP
 //! commands, SMTP, message composition, TLS roots — are public for callers that need them.
 //!
-//! All connections use Mozilla's root store minus the eMudhra/emSign roots ([`tls`]).
+//! All connections use Mozilla's root store minus the eMudhra/emSign roots ([`tls`], from
+//! [`pim_commons`]), and credentials live in the OS keyring ([`secrets`], also from
+//! [`pim_commons`]).
 //!
 //! IMAP sessions are reached through the [`mail_server::MailServer`] trait. Tests (and, with
 //! the `test-util` feature, other crates) can run an engine against the in-memory `fake`
@@ -15,11 +17,11 @@
 //! `NO` responses.
 //!
 //! ```no_run
-//! use email_engine::{Engine, tls};
+//! use pim_mail::{Engine, tls};
 //!
 //! # async fn run() -> anyhow::Result<()> {
 //! tls::init();
-//! let engine = Engine::load()?; // ~/.config/email-mcp/config.toml
+//! let engine = Engine::load()?; // ~/.config/pim-mcp/config.toml
 //! let account = engine.account(None).await?; // the default account
 //! let page = engine.list_messages(&account, "INBOX", false, 0, 10).await?;
 //! for m in page.messages {
@@ -59,11 +61,17 @@ pub mod mailboxes;
 pub mod messages;
 pub mod oauth;
 pub mod queued;
-pub mod secrets;
 pub mod sending;
 pub mod sieve;
 pub mod smtp;
 pub mod tls;
 
+pub use pim_commons::secrets;
+
 pub use engine::{Engine, LoginState};
 pub use error::{LoginRejected, SetupNeeded};
+
+/// Compiles the README's examples as doctests, so they stay in step with the API.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+pub struct ReadmeDoctests;

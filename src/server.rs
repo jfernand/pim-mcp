@@ -1,17 +1,17 @@
 //! The MCP front end: tool parameter schemas, JSON results, and the guidance the agent gets.
-//! All mail work is done by [`email_engine::Engine`].
+//! All mail work is done by [`pim_mail::Engine`].
 
 use std::sync::Arc;
 
-use email_engine::accounts::{AccountStatus, AccountUpdate, LoginStart, NewAccount};
-use email_engine::cache::queue::{Command, Op, State};
-use email_engine::cache::worker::CommandStatus;
-use email_engine::compose::{Attachment, Compose};
-use email_engine::config::{Account, AuthMethod, Provider, RemoveBy, SmtpSecurity};
-use email_engine::messages::{MessagePage, MessageSummary, MessageView, SearchCriteria};
-use email_engine::queued::{CacheStatus, Discarded, Mutation, QueueDepth, utc_rfc3339};
-use email_engine::sending::SendReport;
-use email_engine::{Engine, LoginState, SetupNeeded, oauth};
+use pim_mail::accounts::{AccountStatus, AccountUpdate, LoginStart, NewAccount};
+use pim_mail::cache::queue::{Command, Op, State};
+use pim_mail::cache::worker::CommandStatus;
+use pim_mail::compose::{Attachment, Compose};
+use pim_mail::config::{Account, AuthMethod, Provider, RemoveBy, SmtpSecurity};
+use pim_mail::messages::{MessagePage, MessageSummary, MessageView, SearchCriteria};
+use pim_mail::queued::{CacheStatus, Discarded, Mutation, QueueDepth, utc_rfc3339};
+use pim_mail::sending::SendReport;
+use pim_mail::{Engine, LoginState, SetupNeeded, oauth};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};
@@ -1858,7 +1858,7 @@ impl EmailServer {
 impl ServerHandler for EmailServer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new("email-mcp", env!("CARGO_PKG_VERSION")))
+            .with_server_info(Implementation::new("pim-mcp", env!("CARGO_PKG_VERSION")))
             .with_instructions(
                 "Read, write, send and organize email across several IMAP/SMTP accounts (iCloud, Gmail, others). \
                  Every mail tool takes an optional `account` (id or email); omitted means the first, default account. \
@@ -1881,7 +1881,7 @@ impl ServerHandler for EmailServer {
 
 #[cfg(test)]
 mod tests {
-    use email_engine::config::provider_defaults;
+    use pim_mail::config::provider_defaults;
 
     use super::*;
 

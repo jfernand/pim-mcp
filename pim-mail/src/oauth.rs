@@ -177,7 +177,7 @@ impl PendingLogin {
             respond(
                 &mut sock,
                 200,
-                "Signed in to email-mcp. You can close this tab.",
+                "Signed in to pim-mcp. You can close this tab.",
             )
             .await;
             return Ok(code);
@@ -186,7 +186,7 @@ impl PendingLogin {
 }
 
 async fn respond(sock: &mut tokio::net::TcpStream, status: u16, msg: &str) {
-    let body = format!("<!doctype html><meta charset=utf-8><title>email-mcp</title><p>{msg}</p>");
+    let body = format!("<!doctype html><meta charset=utf-8><title>pim-mcp</title><p>{msg}</p>");
     let resp = format!(
         "HTTP/1.1 {status} OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()

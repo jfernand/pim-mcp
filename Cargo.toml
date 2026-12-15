@@ -1,31 +1,33 @@
 [package]
-name = "email-mcp"
+name = "pim-mcp"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "MCP server for reading, writing, sending and organizing email across multiple IMAP/SMTP accounts (iCloud, Gmail, others)"
+description = "MCP server for personal information: email across several IMAP/SMTP accounts (iCloud, Gmail, others), with calendars and contacts to come"
 license.workspace = true
 readme = "README.md"
 repository.workspace = true
-keywords = ["mcp", "email", "imap", "smtp", "gmail"]
+documentation = "https://docs.rs/pim-mcp"
+keywords = ["mcp", "email", "imap", "pim", "ai"]
 categories = ["email", "command-line-utilities"]
 include = ["/src", "/README.md", "/LICENSE-APACHE", "/LICENSE-MIT"]
 
-# `email-mcp` stays the root package; `email-engine` is the mail engine it
-# drives (accounts, credentials, IMAP, SMTP, composing), usable without MCP.
+# `pim-mcp` is the root package: the one MCP server binary. The libraries it drives are
+# usable without MCP: `pim-mail` (accounts, IMAP, SMTP, the cache, Sieve) on top of
+# `pim-commons` (directories, keyring secrets, TLS).
 [workspace]
-members = ["email-engine"]
+members = ["pim-commons", "pim-mail"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/jfernand/email-mcp"
+repository = "https://github.com/jfernand/pim-mcp"
 
 [dependencies]
 anyhow = "1.0.104"
-email-engine = { path = "email-engine", version = "0.1.0", features = ["schema"] }
+pim-mail = { path = "pim-mail", version = "0.1.0", features = ["schema"] }
 rmcp = { version = "3.6.0", features = ["server", "transport-io", "macros"] }
 schemars = "1.2.3"
 serde = { version = "1.0.229", features = ["derive"] }

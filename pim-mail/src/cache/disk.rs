@@ -88,7 +88,7 @@ const DELETE_CHUNK: usize = 1024;
 /// Why a store could not be opened.
 #[derive(Debug)]
 pub enum OpenError {
-    /// Another read-write handle — another email-mcp process, most likely — has the store.
+    /// Another read-write handle — another pim-mcp process, most likely — has the store.
     /// The caller runs uncached and unqueued (a read-only handle is no fallback: it is a
     /// snapshot the owner's merge can invalidate).
     Locked(PathBuf),
@@ -104,7 +104,7 @@ impl fmt::Display for OpenError {
         match self {
             OpenError::Locked(dir) => write!(
                 f,
-                "{} is in use by another process (is another email-mcp running?)",
+                "{} is in use by another process (is another pim-mcp running?)",
                 dir.display()
             ),
             OpenError::SchemaMismatch { dir, detail } => {

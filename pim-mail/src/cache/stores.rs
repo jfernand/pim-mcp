@@ -1,7 +1,7 @@
 //! Opening the on-disk cache and queue at startup, with the plan's fallbacks.
 //!
 //! - `[cache] enabled = false` → no stores: every tool talks to the server.
-//! - Either store locked by another process → no stores, and a warning: one email-mcp at a
+//! - Either store locked by another process → no stores, and a warning: one pim-mcp at a
 //!   time uses the cache; the others run uncached and unqueued.
 //! - The cache's schema changed or its files are unreadable → it was rebuilt empty; the
 //!   queue is replayed into it and mailboxes resync on demand.
@@ -60,7 +60,7 @@ pub fn open_stores_in(cache_dir: PathBuf, queue_dir: PathBuf) -> Opened {
             return Opened::Unusable(format!(
                 "{e}. The queue in {} holds changes not yet made on the server, so it is left \
                  exactly as it is and nothing in it is lost; running without the cache and \
-                 queue until it can be opened (a newer email-mcp may be needed)",
+                 queue until it can be opened (a newer pim-mcp may be needed)",
                 queue_dir.display()
             ));
         }
@@ -105,7 +105,7 @@ pub fn open_stores_in(cache_dir: PathBuf, queue_dir: PathBuf) -> Opened {
 
 fn locked(dir: &std::path::Path) -> String {
     format!(
-        "{} is in use by another email-mcp process; running without the cache",
+        "{} is in use by another pim-mcp process; running without the cache",
         dir.display()
     )
 }
@@ -132,7 +132,7 @@ mod tests {
                 .is_empty()
         );
         match open_stores_in(c, q) {
-            Opened::Uncached(why) => assert!(why.contains("another email-mcp"), "{why}"),
+            Opened::Uncached(why) => assert!(why.contains("another pim-mcp"), "{why}"),
             _ => panic!("the stores are locked"),
         }
         drop(first);
