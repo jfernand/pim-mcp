@@ -1,5 +1,5 @@
 {
-  "instructions": "Read, write, send and organize email across several IMAP/SMTP accounts (iCloud, Gmail, others). Every mail tool takes an optional `account` (id or email); omitted means the first, default account. Messages are identified by mailbox + UID, as returned by list_messages/search_messages. Set up accounts with add_account then login; check with account_status. Each account's settings and how to apply them are returned by list_accounts (e.g. `remove_messages` says whether removing means move_messages to trash or delete_messages); check them before removing messages, and change them with update_account. Sending email and deleting messages act on the user's real mailbox, so confirm recipients and content with the user first. Changes to messages (flags, moves, copies, deletions, the Sent copy of a sent message) apply locally at once and survive restarts, but are done only once the server confirms them: each such result has a `status` of done, failed or queued. A queued change must NOT be reported to the user as done: say it is pending, and check pending_commands later; failed changes also show up there, to retry_command or discard_command.",
+  "instructions": "Read, write, send and organize email across several IMAP/SMTP accounts (iCloud, Gmail, others). Every mail tool takes an optional `account` (id or email); omitted means the first, default account. Messages are identified by mailbox + UID, as returned by list_messages/search_messages. Set up accounts with add_account then login; check with account_status. Each account's settings and how to apply them are returned by list_accounts (e.g. `remove_messages` says whether removing means move_messages to trash or delete_messages); check them before removing messages, and change them with update_account. Sending email and deleting messages act on the user's real mailbox, so confirm recipients and content with the user first. Changes to messages (flags, moves, copies, deletions, the Sent copy of a sent message) apply locally at once and survive restarts, but are done only once the server confirms them: each such result has a `status` of done, failed or queued. A queued change must NOT be reported to the user as done: say it is pending, and check pending_commands later; failed changes also show up there, to retry_command or discard_command. Server-side filters (Sieve scripts, run by the server on incoming mail) are managed with list_sieve_scripts, get_sieve_script, put_sieve_script, activate_sieve_script and delete_sieve_script, on password accounts whose server offers ManageSieve.",
   "server": {
     "name": "email-mcp",
     "version": "0.1.0"
@@ -26,6 +26,30 @@
         "type": "object"
       },
       "name": "account_status"
+    },
+    {
+      "description": "Make a server-side filter (Sieve script) the active one, replacing the currently active script; omit `name` to deactivate server-side filtering altogether.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account": {
+            "description": "Account id or email address. Omit to use the default (first) account.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "Script to make active. Omit (or pass an empty string) to deactivate server-side filtering.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "name": "activate_sieve_script"
     },
     {
       "description": "Add an email account. Server settings are filled in automatically for iCloud (me.com/mac.com/icloud.com) and Gmail. iCloud requires an app-specific password (appleid.apple.com → Sign-In and Security → App-Specific Passwords). Gmail can use an app password (auth=password) or OAuth (auth=oauth2, requires set_google_oauth_client). Pass `password` to log in immediately, or call `login` afterwards.",
@@ -183,6 +207,23 @@
             "description": "Save a copy of sent mail to the Sent mailbox (defaults per provider).",
             "type": [
               "boolean",
+              "null"
+            ]
+          },
+          "sieve_host": {
+            "description": "ManageSieve server for server-side filters (Sieve scripts). Defaults to the IMAP host.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sieve_port": {
+            "description": "ManageSieve port. Defaults to 4190.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
               "null"
             ]
           },
@@ -361,6 +402,30 @@
       "name": "delete_messages"
     },
     {
+      "description": "Delete a server-side filter (Sieve script). The server refuses to delete the active script: activate another one, or deactivate filtering with activate_sieve_script, first.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account": {
+            "description": "Account id or email address. Omit to use the default (first) account.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "Script name, as returned by list_sieve_scripts.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "name": "delete_sieve_script"
+    },
+    {
       "description": "Drop a queued or failed command from pending_commands without applying it, then resync its mailboxes so the local cache shows the server's state again.",
       "inputSchema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -436,6 +501,30 @@
         "type": "object"
       },
       "name": "forward_message"
+    },
+    {
+      "description": "Read a server-side filter (Sieve script) by name.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account": {
+            "description": "Account id or email address. Omit to use the default (first) account.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "Script name, as returned by list_sieve_scripts.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "name": "get_sieve_script"
     },
     {
       "description": "Gmail only: add or remove labels on messages without moving them.",
@@ -560,6 +649,23 @@
       "name": "list_messages"
     },
     {
+      "description": "List the account's server-side mail filters (Sieve scripts, over ManageSieve) and which one is active, plus the Sieve extensions the server supports. Only one script runs at a time: the active one, applied by the server to every incoming message. Needs a password account on a server that offers ManageSieve.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account": {
+            "description": "Account id or email address. Omit to use the default (first) account.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "name": "list_sieve_scripts"
+    },
+    {
       "description": "Log in to an account. For password accounts, pass the (app-specific) password; it is verified against IMAP and then stored in the OS keyring. For Gmail OAuth accounts, this returns a Google sign-in URL (and tries to open it in the browser); finish signing in there, then check account_status.",
       "inputSchema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -653,6 +759,40 @@
         "type": "object"
       },
       "name": "pending_commands"
+    },
+    {
+      "description": "Upload a server-side filter (Sieve script). The server validates it first and nothing is stored if it is invalid; its error or warning messages are returned verbatim. The script replaces any script of the same name. `activate` makes it the active script, the one filter the server runs on incoming mail; only one script is active at a time, so activating it stops the previously active one. Check list_sieve_scripts for the supported extensions, and confirm the filter's effect with the user before activating it.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account": {
+            "description": "Account id or email address. Omit to use the default (first) account.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "activate": {
+            "default": false,
+            "description": "Also make this the active script: the one filter the server runs on incoming mail.",
+            "type": "boolean"
+          },
+          "name": {
+            "description": "Script name. A script of this name is replaced.",
+            "type": "string"
+          },
+          "script": {
+            "description": "The whole Sieve script (RFC 5228), e.g. `require [\"fileinto\"]; if header :contains \"subject\" \"invoice\" { fileinto \"Invoices\"; }`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "script"
+        ],
+        "type": "object"
+      },
+      "name": "put_sieve_script"
     },
     {
       "description": "Read a message: headers, body, and a list of attachments. Does not mark it read unless mark_read is true.",
@@ -1311,6 +1451,23 @@
           "save_sent": {
             "type": [
               "boolean",
+              "null"
+            ]
+          },
+          "sieve_host": {
+            "description": "ManageSieve server for server-side filters. Empty string reverts to the IMAP host.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sieve_port": {
+            "description": "ManageSieve port. 0 reverts to the default, 4190.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
               "null"
             ]
           },

@@ -108,6 +108,10 @@ pub struct AddAccountArgs {
     /// How to remove messages from this account: move_to_trash (recoverable) or delete (permanent).
     /// This is guidance returned by list_accounts; the tools themselves never apply it.
     pub remove_by: Option<RemoveBy>,
+    /// ManageSieve server for server-side filters (Sieve scripts). Defaults to the IMAP host.
+    pub sieve_host: Option<String>,
+    /// ManageSieve port. Defaults to 4190.
+    pub sieve_port: Option<u16>,
     /// 0-based position in the account list; 0 makes it the default. Defaults to the end.
     pub position: Option<usize>,
     /// Password to store and verify immediately (same as calling login afterwards).
@@ -133,6 +137,10 @@ pub struct UpdateAccountArgs {
     /// Mailbox that "trash" refers to, instead of the one the server marks as Trash.
     /// Must already exist. Empty string reverts to the server's choice.
     pub trash_mailbox: Option<String>,
+    /// ManageSieve server for server-side filters. Empty string reverts to the IMAP host.
+    pub sieve_host: Option<String>,
+    /// ManageSieve port. 0 reverts to the default, 4190.
+    pub sieve_port: Option<u16>,
     /// New 0-based position in the account list; 0 makes it the default.
     pub position: Option<usize>,
 }
@@ -185,6 +193,41 @@ pub struct RenameMailboxArgs {
     pub account: Option<String>,
     pub name: String,
     pub new_name: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct SieveAccountArg {
+    /// Account id or email address. Omit to use the default (first) account.
+    pub account: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct SieveScriptArgs {
+    /// Account id or email address. Omit to use the default (first) account.
+    pub account: Option<String>,
+    /// Script name, as returned by list_sieve_scripts.
+    pub name: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct PutSieveScriptArgs {
+    /// Account id or email address. Omit to use the default (first) account.
+    pub account: Option<String>,
+    /// Script name. A script of this name is replaced.
+    pub name: String,
+    /// The whole Sieve script (RFC 5228), e.g. `require ["fileinto"]; if header :contains "subject" "invoice" { fileinto "Invoices"; }`.
+    pub script: String,
+    /// Also make this the active script: the one filter the server runs on incoming mail.
+    #[serde(default)]
+    pub activate: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct ActivateSieveScriptArgs {
+    /// Account id or email address. Omit to use the default (first) account.
+    pub account: Option<String>,
+    /// Script to make active. Omit (or pass an empty string) to deactivate server-side filtering.
+    pub name: Option<String>,
 }
 
 fn inbox() -> String {
@@ -628,6 +671,7 @@ fn account_json(a: &Account, index: usize) -> Value {
         "default": index == 0,
         "imap": format!("{}:{}", a.imap_host, a.imap_port),
         "smtp": format!("{}:{} ({:?})", a.smtp_host, a.smtp_port, a.smtp_security),
+        "sieve": format!("{}:{}", a.sieve_host(), a.sieve_port()),
         "save_sent": a.save_sent,
         "remove_by": a.remove_by,
         "trash_mailbox": a.trash_mailbox,
@@ -920,6 +964,8 @@ impl EmailServer {
                 smtp_security: a.smtp_security,
                 save_sent: a.save_sent,
                 remove_by: a.remove_by,
+                sieve_host: a.sieve_host,
+                sieve_port: a.sieve_port,
                 position: a.position,
             })
             .await
@@ -964,6 +1010,8 @@ impl EmailServer {
                     save_sent: u.save_sent,
                     remove_by: u.remove_by,
                     trash_mailbox: u.trash_mailbox,
+                    sieve_host: u.sieve_host,
+                    sieve_port: u.sieve_port,
                     position: u.position,
                 },
             )
@@ -1150,6 +1198,127 @@ impl EmailServer {
             .await
             .map_err(fail)?;
         done(json!({ "renamed": a.name, "to": a.new_name }))
+    }
+
+    // ----- server-side filters (Sieve) -----
+
+    #[tool(
+        description = "List the account's server-side mail filters (Sieve scripts, over ManageSieve) and which one is active, \
+        plus the Sieve extensions the server supports. Only one script runs at a time: the active one, applied by the server \
+        to every incoming message. Needs a password account on a server that offers ManageSieve."
+    )]
+    async fn list_sieve_scripts(&self, Parameters(a): Parameters<SieveAccountArg>) -> ToolResult {
+        let account = self
+            .account(
+                a.account
+                    .as_deref(),
+            )
+            .await?;
+        let listing = self
+            .engine
+            .list_sieve_scripts(&account)
+            .await
+            .map_err(fail)?;
+        let caps = &listing.capabilities;
+        done(json!({
+            "account": account.id,
+            "scripts": listing
+                .scripts
+                .iter()
+                .map(|s| json!({ "name": s.name, "active": s.active }))
+                .collect::<Vec<_>>(),
+            "active": listing
+                .scripts
+                .iter()
+                .find(|s| s.active)
+                .map(|s| &s.name),
+            "sieve_extensions": caps.sieve_extensions,
+            "implementation": caps.implementation,
+        }))
+    }
+
+    #[tool(description = "Read a server-side filter (Sieve script) by name.")]
+    async fn get_sieve_script(&self, Parameters(a): Parameters<SieveScriptArgs>) -> ToolResult {
+        let account = self
+            .account(
+                a.account
+                    .as_deref(),
+            )
+            .await?;
+        let script = self
+            .engine
+            .get_sieve_script(&account, &a.name)
+            .await
+            .map_err(fail)?;
+        done(json!({ "account": account.id, "name": a.name, "script": script }))
+    }
+
+    #[tool(
+        description = "Upload a server-side filter (Sieve script). The server validates it first and nothing is stored if it is invalid; \
+        its error or warning messages are returned verbatim. The script replaces any script of the same name. \
+        `activate` makes it the active script, the one filter the server runs on incoming mail; only one script is active \
+        at a time, so activating it stops the previously active one. Check list_sieve_scripts for the supported extensions, \
+        and confirm the filter's effect with the user before activating it."
+    )]
+    async fn put_sieve_script(&self, Parameters(a): Parameters<PutSieveScriptArgs>) -> ToolResult {
+        let account = self
+            .account(
+                a.account
+                    .as_deref(),
+            )
+            .await?;
+        let out = self
+            .engine
+            .put_sieve_script(&account, &a.name, &a.script, a.activate)
+            .await
+            .map_err(fail)?;
+        let mut v = json!({ "account": account.id, "saved": a.name, "active": out.activated });
+        if let Some(w) = out.warnings {
+            v["warnings"] = json!(w);
+        }
+        done(v)
+    }
+
+    #[tool(
+        description = "Make a server-side filter (Sieve script) the active one, replacing the currently active script; \
+        omit `name` to deactivate server-side filtering altogether."
+    )]
+    async fn activate_sieve_script(
+        &self,
+        Parameters(a): Parameters<ActivateSieveScriptArgs>,
+    ) -> ToolResult {
+        let account = self
+            .account(
+                a.account
+                    .as_deref(),
+            )
+            .await?;
+        let name = a
+            .name
+            .filter(|n| !n.is_empty());
+        self.engine
+            .activate_sieve_script(&account, name.as_deref())
+            .await
+            .map_err(fail)?;
+        done(json!({ "account": account.id, "active": name }))
+    }
+
+    #[tool(
+        description = "Delete a server-side filter (Sieve script). The server refuses to delete the active script: \
+        activate another one, or deactivate filtering with activate_sieve_script, first."
+    )]
+    async fn delete_sieve_script(&self, Parameters(a): Parameters<SieveScriptArgs>) -> ToolResult {
+        let account = self
+            .account(
+                a.account
+                    .as_deref(),
+            )
+            .await?;
+        self.engine
+            .delete_sieve_script(&account, &a.name)
+            .await
+            .map_err(fail)?;
+        done(json!({ "account": account.id, "deleted": a.name }))
     }
 
     // ----- reading -----
@@ -1702,7 +1871,10 @@ impl ServerHandler for EmailServer {
                  Changes to messages (flags, moves, copies, deletions, the Sent copy of a sent message) apply locally at once and survive restarts, \
                  but are done only once the server confirms them: each such result has a `status` of done, failed or queued. \
                  A queued change must NOT be reported to the user as done: say it is pending, and check pending_commands later; \
-                 failed changes also show up there, to retry_command or discard_command.",
+                 failed changes also show up there, to retry_command or discard_command. \
+                 Server-side filters (Sieve scripts, run by the server on incoming mail) are managed with list_sieve_scripts, \
+                 get_sieve_script, put_sieve_script, activate_sieve_script and delete_sieve_script, \
+                 on password accounts whose server offers ManageSieve.",
             )
     }
 }
@@ -1734,6 +1906,8 @@ mod tests {
             save_sent: d.save_sent,
             remove_by,
             trash_mailbox: trash.map(Into::into),
+            sieve_host: None,
+            sieve_port: None,
         }
     }
 

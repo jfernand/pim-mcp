@@ -39,6 +39,7 @@ equivalent; override with `EMAIL_MCP_CONFIG_DIR`).
 | `save_sent` | Append a copy of sent mail to Sent (Gmail does this itself) |
 | `remove_by` | `move_to_trash` (default) or `delete`: how the agent should remove messages |
 | `trash_mailbox` | Folder "trash" refers to, when the server's flagged one isn't the one your clients use |
+| `sieve_host`, `sieve_port` | ManageSieve server for server-side filters (default: the IMAP host, port 4190) |
 
 The tools do not apply `remove_by` themselves. `list_accounts` returns a `remove_messages`
 instruction for each account, and the agent follows it by calling either `move_messages` to
@@ -54,6 +55,8 @@ Reading: `list_messages`, `search_messages` (including Gmail search syntax), `re
 `save_attachment`.
 Writing: `send_email`, `reply_to_message`, `forward_message`, `save_draft`, `send_draft`.
 Organizing: `update_flags`, `move_messages`, `copy_messages`, `delete_messages`, `gmail_labels`.
+Server-side filters: `list_sieve_scripts`, `get_sieve_script`, `put_sieve_script`,
+`activate_sieve_script`, `delete_sieve_script`.
 
 To review exactly what the agent is told:
 
@@ -61,6 +64,21 @@ To review exactly what the agent is told:
 email-mcp --describe          # instructions, tools and parameters as text
 email-mcp --describe --json   # the raw tool schemas
 ```
+
+## Server-side filters (Sieve)
+
+On servers that offer [ManageSieve](https://www.rfc-editor.org/rfc/rfc5804) (Purelymail,
+Dovecot-based hosts, ...), the agent can read and write the account's
+[Sieve](https://www.rfc-editor.org/rfc/rfc5228) scripts: filters the server runs on every
+incoming message, whether or not a mail client is open. The server holds any number of scripts
+but runs only one, the active one. `put_sieve_script` has the server validate a script before
+storing it and returns its errors and warnings verbatim; `activate` makes it the active script.
+The server refuses to delete the active script.
+
+The connection goes to the account's IMAP host on port 4190 unless `sieve_host` / `sieve_port`
+say otherwise, is upgraded with STARTTLS (a server without STARTTLS is refused, so the password
+is never sent in clear), and signs in with SASL PLAIN using the account's stored password.
+OAuth accounts (Gmail) are not supported; Gmail and iCloud do not offer ManageSieve anyway.
 
 ## Structure
 
