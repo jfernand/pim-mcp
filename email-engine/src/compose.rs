@@ -119,6 +119,10 @@ pub fn build(account: &Account, c: &Compose, keep_bcc: bool) -> Result<Message> 
     if keep_bcc {
         b = b.keep_bcc();
     }
+    // Lettre leaves Message-ID out unless asked. Without one, a saved draft can't be matched
+    // across mailboxes, so copies and moves of it get only the weaker checks. The domain is
+    // the sender's, not this machine's hostname, which would leak into every message.
+    b = b.message_id(Some(new_message_id(&account.email)));
     if let Some(id) = &c.in_reply_to {
         b = b.in_reply_to(id.clone());
     }
@@ -165,6 +169,14 @@ pub fn build(account: &Account, c: &Compose, keep_bcc: bool) -> Result<Message> 
         mixed
     };
     Ok(b.multipart(body)?)
+}
+
+/// A fresh `<random@domain>` Message-ID, using the domain of `email`.
+fn new_message_id(email: &str) -> String {
+    let domain = email
+        .rsplit_once('@')
+        .map_or("localhost", |(_, d)| d);
+    format!("<{:032x}@{domain}>", rand::random::<u128>())
 }
 
 // ---------- helpers for replies / forwards / drafts ----------
@@ -495,6 +507,35 @@ Tomorrow?\r\nAt noon.\r\n";
         assert_eq!(emails(&c.to), ["bob@example.com"]);
         // Me (case-insensitively) and Bob (already in To) are dropped from Cc.
         assert_eq!(emails(&c.cc), ["carol@example.com", "dave@example.com"]);
+    }
+
+    #[test]
+    fn built_messages_get_a_unique_message_id_on_the_sender_domain() {
+        let c = Compose {
+            to: vec!["bob@example.com".into()],
+            subject: "Hi".into(),
+            ..Default::default()
+        };
+        let id = |_| {
+            let raw = build(&account(), &c, true)
+                .unwrap()
+                .formatted();
+            MessageParser::default()
+                .parse(&raw)
+                .unwrap()
+                .message_id()
+                .unwrap()
+                .to_owned()
+        };
+        let (a, b) = (id(0), id(1));
+        assert_ne!(a, b);
+        let domain = account()
+            .email
+            .rsplit_once('@')
+            .unwrap()
+            .1
+            .to_owned();
+        assert!(a.ends_with(&format!("@{domain}")), "{a}");
     }
 
     #[test]
