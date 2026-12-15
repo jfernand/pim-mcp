@@ -823,6 +823,28 @@ async fn an_error_discards_the_session() {
 }
 
 #[tokio::test]
+async fn a_listing_gets_past_a_response_the_parser_rejects() {
+    let (s, e, a) = setup();
+    s.fail_next(Op::FetchSummaries, Failure::Unparsable(3));
+    let page = e
+        .list_messages(&a, "INBOX", false, 0, 10)
+        .await
+        .unwrap();
+    assert_eq!(page.total, 5);
+    assert_eq!(s.count(Op::Connect), 2, "retried on a new session");
+}
+
+#[tokio::test]
+async fn a_response_that_names_no_message_is_not_retried() {
+    let (s, e, a) = setup();
+    s.fail_next(Op::FetchSummaries, Failure::Disconnect);
+    e.list_messages(&a, "INBOX", false, 0, 10)
+        .await
+        .unwrap_err();
+    assert_eq!(s.count(Op::Connect), 1);
+}
+
+#[tokio::test]
 async fn a_server_no_is_reported_as_is() {
     let (s, e, a) = setup();
     s.fail_next(Op::Move, Failure::No("[OVERQUOTA] mailbox full".into()));

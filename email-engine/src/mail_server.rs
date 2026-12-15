@@ -395,11 +395,13 @@ impl MailServer for Session {
     }
 
     async fn select(&mut self, mailbox: &str, condstore: bool) -> Result<SelectedMailbox> {
+        self.selected = None;
         let m = if condstore {
             async_imap::Session::select_condstore(self, mailbox).await?
         } else {
             async_imap::Session::select(self, mailbox).await?
         };
+        self.selected = Some(mailbox.to_owned());
         // async-imap leaves the list empty both when the server sent none and when it sent
         // `PERMANENTFLAGS ()`: only a non-empty list is taken as the server's word.
         let permanent_flags = (!m

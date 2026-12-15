@@ -12,6 +12,11 @@ use crate::engine::Engine;
 use crate::envelope::{Addr, GmailIds};
 use crate::imap;
 use crate::mail_server::{Connector, FlagOp, MailServer};
+
+/// How many times a listing or sync is retried on a new session after a FETCH response the
+/// parser rejected. Each failure names one message, which is fetched differently afterwards,
+/// so every retry gets further; the cap only bounds a server that keeps sending new ones.
+pub(crate) const UNPARSABLE_RETRIES: usize = 20;
 use crate::mailboxes::canonical_mailbox;
 use crate::queued::Mutation;
 
@@ -399,6 +404,29 @@ impl<C: Connector> Engine<C> {
     }
 
     async fn page(
+        &self,
+        account: &Account,
+        mailbox: &str,
+        query: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<MessagePage> {
+        let mut tries = 0;
+        loop {
+            let r = self
+                .page_once(account, mailbox, query, offset, limit)
+                .await;
+            match r {
+                Err(e) if crate::imap::retry_after_unparsable(&e) && tries < UNPARSABLE_RETRIES => {
+                    tracing::warn!("{e:#}; retrying");
+                    tries += 1;
+                }
+                r => return r,
+            }
+        }
+    }
+
+    async fn page_once(
         &self,
         account: &Account,
         mailbox: &str,

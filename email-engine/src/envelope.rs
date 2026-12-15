@@ -143,11 +143,20 @@ pub struct Summary {
 /// The summary FETCH query. `gmail` adds the X-GM-EXT-1 items, `condstore` adds MODSEQ;
 /// servers without those extensions reject them.
 pub fn summary_query(gmail: bool, condstore: bool) -> String {
+    summary_query_with(gmail, condstore, true)
+}
+
+/// [`summary_query`], leaving out BODYSTRUCTURE when `structure` is false: for messages whose
+/// structure the server describes in a form the parser rejects. Their attachment count is 0.
+pub fn summary_query_with(gmail: bool, condstore: bool, structure: bool) -> String {
     let mut q = String::from("(UID FLAGS");
     if condstore {
         q.push_str(" MODSEQ");
     }
-    q.push_str(" RFC822.SIZE INTERNALDATE BODYSTRUCTURE");
+    q.push_str(" RFC822.SIZE INTERNALDATE");
+    if structure {
+        q.push_str(" BODYSTRUCTURE");
+    }
     if gmail {
         q.push_str(" X-GM-MSGID X-GM-THRID X-GM-LABELS");
     }

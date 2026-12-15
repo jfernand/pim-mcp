@@ -81,6 +81,9 @@ pub enum Failure {
     /// The server answers `OK` with no data: nothing changes, and a query (SEARCH, FETCH)
     /// returns nothing, as if its untagged responses were lost.
     Empty,
+    /// The server describes message `uid` in a form the parser rejects: the session is dead
+    /// afterwards, and the error is an [`crate::imap::UnparsableResponse`] naming the UID.
+    Unparsable(u32),
 }
 
 /// A failure to inject: which calls it hits and how often. By default it hits the next call
@@ -640,7 +643,9 @@ impl Connector for FakeConnector {
             Some(Failure::No(msg)) => {
                 Err(crate::error::LoginRejected(format!("IMAP login failed: {}", no(msg))).into())
             }
-            Some(Failure::Disconnect | Failure::DisconnectAfterApply) => Err(connection_lost()),
+            Some(Failure::Disconnect | Failure::DisconnectAfterApply | Failure::Unparsable(_)) => {
+                Err(connection_lost())
+            }
             Some(Failure::Hang | Failure::HangAfterApply) => {
                 tokio::time::sleep(CONNECT_TIMEOUT).await;
                 bail!(
@@ -691,6 +696,10 @@ impl FakeSession {
             Some(Failure::Disconnect) => {
                 self.broken = true;
                 Err(connection_lost())
+            }
+            Some(Failure::Unparsable(uid)) => {
+                self.broken = true;
+                Err(crate::imap::UnparsableResponse { uid: Some(uid) }.into())
             }
             Some(Failure::Hang) => {
                 self.broken = true;

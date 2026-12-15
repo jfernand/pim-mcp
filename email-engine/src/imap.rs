@@ -19,7 +19,88 @@ use crate::error::LoginRejected;
 use crate::mail_server::{CopyUid, FlagOp, FlagUpdate, MailServer, Refused};
 use crate::oauth::xoauth2_string;
 
-pub type Session = async_imap::Session<TlsStream<TcpStream>>;
+/// An async-imap session over TLS.
+pub type RawSession = async_imap::Session<TlsStream<TcpStream>>;
+
+/// An IMAP session, with what is needed to recognise a mailbox across sessions: the server
+/// and login it belongs to, and the mailbox last selected. Derefs to the async-imap session.
+pub struct Session {
+    inner: RawSession,
+    /// `user@host:port`.
+    identity: String,
+    /// The mailbox of the last successful SELECT.
+    pub(crate) selected: Option<String>,
+}
+
+impl std::ops::Deref for Session {
+    type Target = RawSession;
+    fn deref(&self) -> &RawSession {
+        &self.inner
+    }
+}
+
+impl std::ops::DerefMut for Session {
+    fn deref_mut(&mut self) -> &mut RawSession {
+        &mut self.inner
+    }
+}
+
+/// Messages (server and login, mailbox, UID) whose BODYSTRUCTURE the server sends in a form
+/// the parser rejects. Such a response leaves async-imap unable to read anything further on
+/// that connection, so the session is dropped, and these messages are fetched without
+/// BODYSTRUCTURE from then on. Kept for the life of the process.
+static NO_STRUCTURE: std::sync::Mutex<std::collections::BTreeSet<(String, String, u32)>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// A FETCH response the parser rejected. The connection can't be used after it; retrying on
+/// a new one fetches the message without the part that failed (see [`NO_STRUCTURE`]).
+#[derive(Debug)]
+pub struct UnparsableResponse {
+    pub uid: Option<u32>,
+}
+
+impl std::fmt::Display for UnparsableResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.uid {
+            Some(uid) => write!(
+                f,
+                "the server described message UID {uid} in a form that could not be parsed; \
+                 it is fetched without its MIME structure from now on"
+            ),
+            None => write!(
+                f,
+                "the server sent a FETCH response that could not be parsed"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for UnparsableResponse {}
+
+/// Whether `e` is an [`UnparsableResponse`] that named its message, so a retry on a new
+/// session can get past it.
+pub fn retry_after_unparsable(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<UnparsableResponse>()
+        .is_some_and(|u| {
+            u.uid
+                .is_some()
+        })
+}
+
+/// The UID of the FETCH response at the start of an async-imap parse error's text
+/// (`... during parsing of "* 12 FETCH (UID 345 ...`).
+fn unparsable_uid(msg: &str) -> Option<u32> {
+    let rest = &msg[msg.find("during parsing of")?..];
+    let rest = &rest[rest.find(" FETCH (")?..];
+    let rest = &rest[rest.find("UID ")? + 4..];
+    let digits: String = rest
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits
+        .parse()
+        .ok()
+}
 
 /// Deadline for opening a session: TCP connect, TLS handshake, greeting and login together.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -60,7 +141,7 @@ pub async fn connect(account: &Account, cred: &Credential) -> Result<Session> {
 
 /// Log out, but don't wait long: the session is being discarded either way.
 pub async fn logout(mut s: Session) {
-    let _ = tokio::time::timeout(LOGOUT_TIMEOUT, async_imap::Session::logout(&mut s)).await;
+    let _ = tokio::time::timeout(LOGOUT_TIMEOUT, async_imap::Session::logout(&mut s.inner)).await;
 }
 
 async fn open_session(account: &Account, cred: &Credential) -> Result<Session> {
@@ -96,7 +177,11 @@ async fn open_session(account: &Account, cred: &Credential) -> Result<Session> {
                 })?
         }
     };
-    Ok(session)
+    Ok(Session {
+        inner: session,
+        identity: format!("{}@{host}:{}", account.username(), account.imap_port),
+        selected: None,
+    })
 }
 
 /// `err`, as a [`LoginRejected`] when the server answered LOGIN / AUTHENTICATE with `NO` or
@@ -276,7 +361,62 @@ pub async fn fetch_summaries(s: &mut Session, uids: &[u32]) -> Result<Vec<Summar
     let caps = s
         .capabilities()
         .await?;
-    let query = envelope::summary_query(caps.has_str("X-GM-EXT-1"), caps.has_str("CONDSTORE"));
+    let (gmail, condstore) = (caps.has_str("X-GM-EXT-1"), caps.has_str("CONDSTORE"));
+    let mailbox = s
+        .selected
+        .clone()
+        .unwrap_or_default();
+    let (bare, full): (Vec<u32>, Vec<u32>) = {
+        let bad = NO_STRUCTURE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        uids.iter()
+            .partition(|&&u| {
+                bad.contains(&(
+                    s.identity
+                        .clone(),
+                    mailbox.clone(),
+                    u,
+                ))
+            })
+    };
+    let mut out = Vec::new();
+    for (set, structure) in [(full, true), (bare, false)] {
+        if set.is_empty() {
+            continue;
+        }
+        let query = envelope::summary_query_with(gmail, condstore, structure);
+        match fetch_summary_set(s, &set, &query, &mut out).await {
+            Err(e) if structure => {
+                if let Some(u) = e.downcast_ref::<UnparsableResponse>()
+                    && let Some(uid) = u.uid
+                {
+                    NO_STRUCTURE
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert((
+                            s.identity
+                                .clone(),
+                            mailbox.clone(),
+                            uid,
+                        ));
+                }
+                return Err(e);
+            }
+            r => r?,
+        }
+    }
+    out.sort_by_key(|s| std::cmp::Reverse(s.uid));
+    Ok(out)
+}
+
+/// One `UID FETCH` of summaries for `uids` with `query`, appended to `out`.
+async fn fetch_summary_set(
+    s: &mut Session,
+    uids: &[u32],
+    query: &str,
+    out: &mut Vec<Summary>,
+) -> Result<()> {
     let tag = s
         .run_command(format!("UID FETCH {} {query}", uid_set(uids)))
         .await?;
@@ -284,12 +424,25 @@ pub async fn fetch_summaries(s: &mut Session, uids: &[u32]) -> Result<Vec<Summar
         .iter()
         .copied()
         .collect();
-    let mut out = Vec::new();
     loop {
-        let resp = s
+        let resp = match s
             .read_response()
-            .await?
-            .ok_or_else(|| anyhow!("the server closed the connection during UID FETCH"))?;
+            .await
+        {
+            Ok(r) => r,
+            // async-imap reports a response it can't parse as an I/O error carrying the text.
+            Err(e)
+                if e.to_string()
+                    .contains("during parsing of") =>
+            {
+                return Err(UnparsableResponse {
+                    uid: unparsable_uid(&e.to_string()),
+                }
+                .into());
+            }
+            Err(e) => return Err(e.into()),
+        }
+        .ok_or_else(|| anyhow!("the server closed the connection during UID FETCH"))?;
         match resp.parsed() {
             Response::Fetch(_, attrs) if envelope::is_summary(attrs) => {
                 // Skip what can't be identified, wasn't asked for, or came twice.
@@ -307,14 +460,12 @@ pub async fn fetch_summaries(s: &mut Session, uids: &[u32]) -> Result<Vec<Summar
                 if *status != Status::Ok {
                     return Err(refused_error("UID FETCH", status, outcome));
                 }
-                break;
+                return Ok(());
             }
             // Unsolicited responses (EXISTS, flag updates of other messages) are not ours.
             _ => {}
         }
     }
-    out.sort_by_key(|s| std::cmp::Reverse(s.uid));
-    Ok(out)
 }
 
 /// The error for a tagged answer other than `OK` to `command`: a [`Refused`] for `NO` / `BAD`,
@@ -637,6 +788,19 @@ pub fn quote(s: &str) -> Result<String> {
         s.replace('\\', "\\\\")
             .replace('"', "\\\"")
     ))
+}
+
+#[cfg(test)]
+mod unparsable_tests {
+    use super::*;
+
+    #[test]
+    fn the_uid_comes_from_the_rejected_response() {
+        let msg = r#"Error(Error { input: [42], code: TakeWhile1 }) during parsing of "* 3940 FETCH (UID 34458 MODSEQ (4011) FLAGS (\\Seen) BODYSTRUCTURE ((\"text\" ... 5084  NIL"#;
+        assert_eq!(unparsable_uid(msg), Some(34458));
+        assert_eq!(unparsable_uid("during parsing of \"* OK hi\""), None);
+        assert_eq!(unparsable_uid("something else"), None);
+    }
 }
 
 #[cfg(test)]

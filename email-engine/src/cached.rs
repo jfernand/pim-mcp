@@ -199,11 +199,26 @@ impl<C: Connector> Engine<C> {
         let queue = h
             .queue
             .clone();
-        let synced = self
-            .with_session(account, None, async |s| {
-                sync::sync_mailbox(s, &*tables, &*queue, &account.id, mailbox, &h.sync).await
-            })
-            .await;
+        let mut tries = 0;
+        let synced = loop {
+            let r = self
+                .with_session(account, None, async |s| {
+                    sync::sync_mailbox(s, &*tables, &*queue, &account.id, mailbox, &h.sync).await
+                })
+                .await;
+            match r {
+                // The connection is gone, but the message is now fetched without the part
+                // that failed, so a new session gets past it.
+                Err(e)
+                    if crate::imap::retry_after_unparsable(&e)
+                        && tries < crate::messages::UNPARSABLE_RETRIES =>
+                {
+                    tracing::warn!("{e:#}; retrying");
+                    tries += 1;
+                }
+                r => break r,
+            }
+        };
         match (synced, cached) {
             (Ok(report), _) => {
                 h.clear_mark(&account.id, mailbox, mark);
@@ -1174,6 +1189,32 @@ mod tests {
                 .unwrap()
                 .contains(&"\\Seen".to_string()),
             "peek"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_sync_gets_past_a_response_the_parser_rejects() {
+        let t = setup();
+        t.server
+            .fail_next(
+                crate::fake::Op::FetchSummaries,
+                crate::fake::Failure::Unparsable(2),
+            );
+        let page = t
+            .engine
+            .list_messages(&t.account, "INBOX", false, 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(page.total, 3);
+        assert!(
+            page.stale
+                .is_none(),
+            "synced, not served stale"
+        );
+        assert_eq!(
+            t.server
+                .count(Op::Connect),
+            2
         );
     }
 
