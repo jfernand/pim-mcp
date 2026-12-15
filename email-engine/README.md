@@ -22,6 +22,7 @@ for m in page.messages {
 | `mailboxes` | List, create, delete and rename mailboxes; resolve "trash", "archive", … |
 | `messages` | List, search, fetch and parse messages; save attachments; flags, move, copy, delete, Gmail labels |
 | `sending` | Send over SMTP with a Sent copy, drafts, replies, forwards |
+| `filters`, `sieve` | Server-side Sieve filters: list, read, upload (validated), activate, delete, rename, over a ManageSieve (RFC 5804) client with STARTTLS and SASL PLAIN |
 | `imap`, `smtp`, `compose` | The lower layers, for callers that need them |
 | `config`, `secrets`, `oauth`, `tls` | Configuration file, keyring access, Google OAuth (PKCE), the TLS root store |
 

@@ -75,6 +75,12 @@ pub struct Account {
     /// iCloud flags "Deleted Messages", but Apple Mail clients may use "Trash".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trash_mailbox: Option<String>,
+    /// ManageSieve (RFC 5804) server for server-side filters; defaults to `imap_host`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sieve_host: Option<String>,
+    /// ManageSieve port; defaults to 4190.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sieve_port: Option<u16>,
 }
 
 impl Account {
@@ -82,6 +88,19 @@ impl Account {
         self.username
             .as_deref()
             .unwrap_or(&self.email)
+    }
+
+    /// The ManageSieve host: `sieve_host`, or the IMAP host.
+    pub fn sieve_host(&self) -> &str {
+        self.sieve_host
+            .as_deref()
+            .unwrap_or(&self.imap_host)
+    }
+
+    /// The ManageSieve port: `sieve_port`, or 4190.
+    pub fn sieve_port(&self) -> u16 {
+        self.sieve_port
+            .unwrap_or(crate::sieve::DEFAULT_PORT)
     }
 }
 
@@ -345,11 +364,18 @@ mod tests {
         let a = &cfg.accounts[0];
         assert_eq!(a.remove_by, RemoveBy::MoveToTrash);
         assert_eq!(a.trash_mailbox, None);
+        assert_eq!(a.sieve_host(), "imap.mail.me.com");
+        assert_eq!(a.sieve_port(), 4190);
         // Unset trash_mailbox is not written back.
         assert!(
             !toml::to_string(&cfg)
                 .unwrap()
                 .contains("trash_mailbox")
+        );
+        assert!(
+            !toml::to_string(&cfg)
+                .unwrap()
+                .contains("sieve_")
         );
     }
 

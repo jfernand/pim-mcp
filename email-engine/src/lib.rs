@@ -3,7 +3,8 @@
 //! [`Engine`] holds the configured accounts, their credentials (in the OS keyring) and one
 //! IMAP session per account, and offers every operation as a typed async method:
 //! accounts and sign-in ([`accounts`]), mailboxes ([`mailboxes`]), reading, searching and
-//! organizing messages ([`messages`]), and sending ([`sending`]). The lower layers — IMAP
+//! organizing messages ([`messages`]), sending ([`sending`]), and server-side Sieve filters
+//! over ManageSieve ([`filters`]). The lower layers — IMAP
 //! commands, SMTP, message composition, TLS roots — are public for callers that need them.
 //!
 //! All connections use Mozilla's root store minus the eMudhra/emSign roots ([`tls`]).
@@ -51,6 +52,7 @@ pub const RECOMMENDED_STACK_SIZE: usize = 64 << 20;
 pub mod error;
 #[cfg(any(test, feature = "test-util"))]
 pub mod fake;
+pub mod filters;
 pub mod imap;
 pub mod mail_server;
 pub mod mailboxes;
@@ -59,6 +61,7 @@ pub mod oauth;
 pub mod queued;
 pub mod secrets;
 pub mod sending;
+pub mod sieve;
 pub mod smtp;
 pub mod tls;
 

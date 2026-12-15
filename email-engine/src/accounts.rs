@@ -33,12 +33,17 @@ pub struct NewAccount {
     pub smtp_security: Option<SmtpSecurity>,
     pub save_sent: Option<bool>,
     pub remove_by: Option<RemoveBy>,
+    /// ManageSieve host; defaults to the IMAP host.
+    pub sieve_host: Option<String>,
+    /// ManageSieve port; defaults to 4190.
+    pub sieve_port: Option<u16>,
     /// 0-based position in the account list (0 = default). Defaults to the end.
     pub position: Option<usize>,
 }
 
 /// Changes to an account; `None` leaves a setting alone. For the optional text settings
-/// (`display_name`, `username`, `trash_mailbox`) an empty string clears the value.
+/// (`display_name`, `username`, `trash_mailbox`, `sieve_host`) an empty string clears the
+/// value, and `sieve_port` 0 reverts to the default port.
 #[derive(Debug, Clone, Default)]
 pub struct AccountUpdate {
     pub display_name: Option<String>,
@@ -53,6 +58,8 @@ pub struct AccountUpdate {
     pub remove_by: Option<RemoveBy>,
     /// Must name an existing, selectable mailbox.
     pub trash_mailbox: Option<String>,
+    pub sieve_host: Option<String>,
+    pub sieve_port: Option<u16>,
     pub position: Option<usize>,
 }
 
@@ -180,6 +187,12 @@ impl NewAccount {
                 .remove_by
                 .unwrap_or_default(),
             trash_mailbox: None,
+            sieve_host: self
+                .sieve_host
+                .filter(|h| !h.is_empty()),
+            sieve_port: self
+                .sieve_port
+                .filter(|&p| p != 0),
         })
     }
 }
@@ -224,6 +237,12 @@ impl AccountUpdate {
         }
         if let Some(v) = self.trash_mailbox {
             a.trash_mailbox = non_empty(v);
+        }
+        if let Some(v) = self.sieve_host {
+            a.sieve_host = non_empty(v);
+        }
+        if let Some(v) = self.sieve_port {
+            a.sieve_port = Some(v).filter(|&p| p != 0);
         }
         Ok(a.auth != old_auth)
     }
@@ -669,6 +688,34 @@ mod tests {
         .unwrap();
         assert_eq!(a.imap_port, 993);
         assert_eq!(a.smtp_security, SmtpSecurity::Starttls);
+    }
+
+    #[test]
+    fn sieve_settings_default_to_the_imap_host_and_can_be_cleared() {
+        let mut a = new("jane@me.com")
+            .resolve()
+            .unwrap();
+        assert_eq!(a.sieve_host(), "imap.mail.me.com");
+        assert_eq!(a.sieve_port(), 4190);
+        AccountUpdate {
+            sieve_host: Some("sieve.example.org".into()),
+            sieve_port: Some(2000),
+            ..Default::default()
+        }
+        .apply(&mut a)
+        .unwrap();
+        assert_eq!(a.sieve_host(), "sieve.example.org");
+        assert_eq!(a.sieve_port(), 2000);
+        AccountUpdate {
+            sieve_host: Some(String::new()),
+            sieve_port: Some(0),
+            ..Default::default()
+        }
+        .apply(&mut a)
+        .unwrap();
+        assert_eq!(a.sieve_host, None);
+        assert_eq!(a.sieve_port, None);
+        assert_eq!(a.sieve_port(), 4190);
     }
 
     #[test]

@@ -457,6 +457,8 @@ mod tests {
             save_sent: true,
             remove_by: Default::default(),
             trash_mailbox: None,
+            sieve_host: None,
+            sieve_port: None,
         }
     }
 
