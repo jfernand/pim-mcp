@@ -819,8 +819,9 @@ async fn cache_status_reports_mailboxes_and_queue_depth() {
     );
     assert_eq!(a.mailboxes[0].0, "INBOX");
     let inbox = &a.mailboxes[0].1;
-    assert_eq!(inbox.exists, 3);
-    assert_eq!(inbox.unread, 3);
+    // The queued expunge of UID 1 already shows: the counts are the cache's, not the sync's.
+    assert_eq!(inbox.exists, 2);
+    assert_eq!(inbox.unread, 2);
     assert_eq!(inbox.last_sync, now());
     assert!(!inbox.backfill_pending());
 }

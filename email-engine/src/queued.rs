@@ -84,7 +84,8 @@ impl QueueDepth {
 #[derive(Debug, Clone)]
 pub struct AccountCacheStatus {
     pub account: String,
-    /// Every mailbox with a sync checkpoint, by name.
+    /// Every mailbox with a sync checkpoint, by name, with `exists` and `unread` counted from
+    /// the cache as it is now rather than as of the last sync.
     pub mailboxes: Vec<(String, MailboxState)>,
     pub queue: QueueDepth,
 }
@@ -525,10 +526,19 @@ impl<C: Connector> Engine<C> {
                 .tables
                 .mailboxes(&id)?
             {
-                if let Some(state) = h
+                if let Some(mut state) = h
                     .tables
                     .mailbox_state(&id, &m)?
                 {
+                    // The checkpoint's counts are as of the last sync; queued and direct
+                    // changes since then show in the cache, so count what it holds now.
+                    state.exists = h
+                        .tables
+                        .uids(&id, &m, state.uidvalidity)?
+                        .len() as u32;
+                    state.unread = h
+                        .tables
+                        .unread_count(&id, &m, state.uidvalidity)?;
                     mailboxes.push((m, state));
                 }
             }
