@@ -243,14 +243,14 @@ impl<C: Connector> Engine<C> {
                 }
             }
         }
-        let result = match timeout(imap::CALL_TIMEOUT, f(session)).await {
+        let result = match timeout(imap::call_timeout(), f(session)).await {
             Ok(r) => r,
             Err(_) => {
                 guard.take();
                 bail!(
                     "the server did not respond within {}s and the connection was reset; \
                      the operation may or may not have taken effect, so check before retrying",
-                    imap::CALL_TIMEOUT.as_secs()
+                    imap::call_timeout().as_secs()
                 );
             }
         };

@@ -409,8 +409,12 @@ pim-mail = { version = "0.1", features = ["test-util"] }
 
 ## Robustness
 
-- **Deadlines:** connecting has 30 s, NOOP and SELECT 30 s, and a whole operation 180 s. A
-  stalled session is dropped instead of blocking the account.
+- **Deadlines:** connecting has 30 s, NOOP and SELECT 30 s, and a whole operation 180 s
+  (`PIM_MCP_CALL_TIMEOUT_SECS` changes the last). A stalled session is dropped instead of
+  blocking the account.
+- **Large messages:** a message over 1 MiB is downloaded in 1 MiB pieces
+  (`BODY.PEEK[]<offset.length>`). A single multi-megabyte FETCH can stall: a 27 MB message on
+  iCloud never arrived in 30 minutes, but came in 16 s in pieces.
 - **Retries:** a dropped connection is retried on a fresh session.
 - **Unparsable messages:** if the IMAP parser rejects a message's BODYSTRUCTURE (iCloud sends
   some malformed ones), that message is fetched again without its structure. Its attachment

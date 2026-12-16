@@ -107,8 +107,20 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Deadline for a single short command (NOOP, SELECT) issued outside a tool's own work.
 pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 /// Deadline for everything one tool call does with a session. Generous, because a call may
-/// fetch large bodies or append a message with attachments.
-pub const CALL_TIMEOUT: Duration = Duration::from_secs(180);
+/// fetch large bodies or append a message with attachments: 180 s, or
+/// `PIM_MCP_CALL_TIMEOUT_SECS` seconds when that is set (for large messages on slow links).
+pub fn call_timeout() -> Duration {
+    static T: std::sync::LazyLock<Duration> = std::sync::LazyLock::new(|| {
+        std::env::var("PIM_MCP_CALL_TIMEOUT_SECS")
+            .ok()
+            .and_then(|s| {
+                s.parse()
+                    .ok()
+            })
+            .map_or(Duration::from_secs(180), Duration::from_secs)
+    });
+    *T
+}
 /// Deadline for LOGOUT; a session being discarded is not worth waiting on.
 const LOGOUT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -658,8 +670,23 @@ pub async fn search(s: &mut Session, query: &str) -> Result<Vec<u32>> {
 }
 
 pub async fn fetch_raw(s: &mut Session, uid: u32) -> Result<(Vec<u8>, Vec<String>)> {
+    fetch_raw_over(&mut s.inner, uid).await
+}
+
+/// Any connection an async-imap session can run over: TLS in production, an in-memory pipe
+/// in tests.
+trait Stream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + std::fmt::Debug + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + std::fmt::Debug + Send> Stream
+    for T
+{
+}
+
+async fn fetch_raw_over<T: Stream>(
+    s: &mut async_imap::Session<T>,
+    uid: u32,
+) -> Result<(Vec<u8>, Vec<String>)> {
     let fetches: Vec<Fetch> = s
-        .uid_fetch(uid.to_string(), "(UID FLAGS BODY.PEEK[])")
+        .uid_fetch(uid.to_string(), "(UID FLAGS RFC822.SIZE)")
         .await?
         .try_collect()
         .await?;
@@ -667,16 +694,71 @@ pub async fn fetch_raw(s: &mut Session, uid: u32) -> Result<(Vec<u8>, Vec<String
         .iter()
         .find(|f| f.uid == Some(uid))
         .ok_or_else(|| anyhow!("no message with UID {uid} in the selected mailbox"))?;
-    let body = f
-        .body()
-        .ok_or_else(|| anyhow!("server returned no body for UID {uid}"))?
-        .to_vec();
-    Ok((
-        body,
-        f.flags()
-            .map(|fl| flag_name(&fl))
-            .collect(),
-    ))
+    let flags = f
+        .flags()
+        .map(|fl| flag_name(&fl))
+        .collect();
+    let size = f
+        .size
+        .unwrap_or(0) as usize;
+    let body = if size > RAW_CHUNK {
+        fetch_raw_in_chunks(s, uid, size).await?
+    } else {
+        fetch_body_section(s, uid, "BODY.PEEK[]")
+            .await?
+            .ok_or_else(|| anyhow!("server returned no body for UID {uid}"))?
+    };
+    Ok((body, flags))
+}
+
+/// Messages larger than this are fetched in pieces of this size. A single multi-megabyte
+/// FETCH response can stall the connection (seen with a 27 MB message on iCloud, which did
+/// not arrive in 30 minutes), while 1 MiB pieces arrive steadily.
+const RAW_CHUNK: usize = 1 << 20;
+
+async fn fetch_raw_in_chunks<T: Stream>(
+    s: &mut async_imap::Session<T>,
+    uid: u32,
+    size: usize,
+) -> Result<Vec<u8>> {
+    let mut body = Vec::with_capacity(size);
+    loop {
+        let item = format!("BODY.PEEK[]<{}.{RAW_CHUNK}>", body.len());
+        // A partial fetch past the end returns an empty section, which some servers send as NIL.
+        let piece = fetch_body_section(s, uid, &item)
+            .await?
+            .unwrap_or_default();
+        tracing::debug!(
+            "UID {uid}: fetched {} of {size} bytes",
+            body.len() + piece.len()
+        );
+        let last = piece.len() < RAW_CHUNK;
+        body.extend_from_slice(&piece);
+        // RFC822.SIZE is only a hint for where to stop: a short (or empty) piece is the end.
+        if last {
+            return Ok(body);
+        }
+    }
+}
+
+/// The body section `item` (e.g. `BODY.PEEK[]` or `BODY.PEEK[]<0.1024>`) of message `uid`,
+/// or `None` if the server sent none (or NIL).
+async fn fetch_body_section<T: Stream>(
+    s: &mut async_imap::Session<T>,
+    uid: u32,
+    item: &str,
+) -> Result<Option<Vec<u8>>> {
+    let fetches: Vec<Fetch> = s
+        .uid_fetch(uid.to_string(), format!("(UID {item})"))
+        .await?
+        .try_collect()
+        .await?;
+    let f = fetches
+        .iter()
+        .find(|f| f.uid == Some(uid))
+        .ok_or_else(|| anyhow!("no message with UID {uid} in the selected mailbox"))?;
+    Ok(f.body()
+        .map(<[u8]>::to_vec))
 }
 
 /// An IMAP sequence set for `uids`, with consecutive runs collapsed into ranges
@@ -806,6 +888,153 @@ mod unparsable_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A scripted IMAP server holding one message (UID 7), on the far end of an in-memory
+    /// pipe. It answers LOGIN and UID FETCH, serving `BODY[]<off.len>` pieces the way real
+    /// servers do, and returns the FETCH items it was asked for.
+    async fn serve_one_message(stream: tokio::io::DuplexStream, message: Vec<u8>) -> Vec<String> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let (read, mut write) = tokio::io::split(stream);
+        let mut lines = BufReader::new(read).lines();
+        let mut asked = Vec::new();
+        write
+            .write_all(b"* OK scripted server ready\r\n")
+            .await
+            .unwrap();
+        while let Ok(Some(line)) = lines
+            .next_line()
+            .await
+        {
+            let (tag, command) = line
+                .split_once(' ')
+                .unwrap();
+            let mut reply = Vec::new();
+            if command.starts_with("LOGIN") {
+            } else if let Some(items) = command.strip_prefix("UID FETCH 7 ") {
+                asked.push(items.to_owned());
+                if items.contains("RFC822.SIZE") {
+                    reply.extend(
+                        format!(
+                            "* 1 FETCH (UID 7 FLAGS (\\Seen) RFC822.SIZE {})\r\n",
+                            message.len()
+                        )
+                        .bytes(),
+                    );
+                } else {
+                    let (origin, piece) = match items
+                        .split_once('<')
+                        .and_then(|(_, r)| {
+                            r.trim_end_matches(">)")
+                                .split_once('.')
+                        }) {
+                        Some((off, len)) => {
+                            let off: usize = off
+                                .parse()
+                                .unwrap();
+                            let len: usize = len
+                                .parse()
+                                .unwrap();
+                            let start = off.min(message.len());
+                            let end = (off + len).min(message.len());
+                            (format!("<{off}>"), &message[start..end])
+                        }
+                        None => (String::new(), &message[..]),
+                    };
+                    reply.extend(
+                        format!("* 1 FETCH (UID 7 BODY[]{origin} {{{}}}\r\n", piece.len()).bytes(),
+                    );
+                    reply.extend_from_slice(piece);
+                    reply.extend(b")\r\n");
+                }
+            } else if command.starts_with("LOGOUT") {
+                break;
+            } else {
+                reply.extend(format!("{tag} BAD unexpected\r\n").bytes());
+                write
+                    .write_all(&reply)
+                    .await
+                    .unwrap();
+                continue;
+            }
+            reply.extend(format!("{tag} OK done\r\n").bytes());
+            write
+                .write_all(&reply)
+                .await
+                .unwrap();
+        }
+        asked
+    }
+
+    /// Fetches UID 7 of `message` from the scripted server, returning the body and flags
+    /// fetched and the FETCH items the server was asked for.
+    async fn fetch_from_script(message: Vec<u8>) -> (Vec<u8>, Vec<String>, Vec<String>) {
+        let (client_end, server_end) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(serve_one_message(server_end, message));
+        let mut session = async_imap::Client::new(client_end)
+            .login("user", "secret")
+            .await
+            .map_err(|(e, _)| e)
+            .unwrap();
+        let (body, flags) = fetch_raw_over(&mut session, 7)
+            .await
+            .unwrap();
+        session
+            .logout()
+            .await
+            .ok();
+        drop(session);
+        (
+            body,
+            flags,
+            server
+                .await
+                .unwrap(),
+        )
+    }
+
+    /// A message of `len` bytes that differs at every offset a misplaced piece could land on.
+    fn message_of(len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|i| (i % 251) as u8)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_small_message_is_fetched_whole() {
+        let message = message_of(5000);
+        let (body, flags, asked) = fetch_from_script(message.clone()).await;
+        assert_eq!(body, message);
+        assert_eq!(flags, ["\\Seen"]);
+        assert_eq!(asked, ["(UID FLAGS RFC822.SIZE)", "(UID BODY.PEEK[])"]);
+    }
+
+    #[tokio::test]
+    async fn a_large_message_is_fetched_in_pieces() {
+        let message = message_of(2 * RAW_CHUNK + 12_345);
+        let (body, flags, asked) = fetch_from_script(message.clone()).await;
+        assert_eq!(body.len(), message.len());
+        assert!(body == message, "the pieces were reassembled out of order");
+        assert_eq!(flags, ["\\Seen"]);
+        assert_eq!(
+            asked,
+            [
+                "(UID FLAGS RFC822.SIZE)".to_owned(),
+                format!("(UID BODY.PEEK[]<0.{RAW_CHUNK}>)"),
+                format!("(UID BODY.PEEK[]<{RAW_CHUNK}.{RAW_CHUNK}>)"),
+                format!("(UID BODY.PEEK[]<{}.{RAW_CHUNK}>)", 2 * RAW_CHUNK),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_message_of_whole_pieces_ends_on_an_empty_one() {
+        let message = message_of(2 * RAW_CHUNK);
+        let (body, _, asked) = fetch_from_script(message.clone()).await;
+        assert!(body == message);
+        // Two full pieces, then an empty one past the end says there is no more.
+        assert_eq!(asked.len(), 4);
+    }
 
     #[test]
     fn uid_set_collapses_runs_into_ranges() {

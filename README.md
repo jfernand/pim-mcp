@@ -190,6 +190,7 @@ How the cache works, and how to use it from Rust, is in
 | Command queue: pending changes, never deleted automatically | `~/.local/share/pim-mcp/queue` | `PIM_MCP_DATA_DIR` (the parent) |
 | Secrets | OS keyring, service `pim-mcp` | `secret_store = "file"` in `config.toml` |
 | Logs | stderr | `RUST_LOG` (default `warn`) |
+| Deadline for one mail operation | 180 s | `PIM_MCP_CALL_TIMEOUT_SECS` |
 
 macOS and Windows use their platform equivalents. The rules are in
 [pim-commons' README](https://github.com/jfernand/pim-mcp/blob/master/pim-commons/README.md#directories).
